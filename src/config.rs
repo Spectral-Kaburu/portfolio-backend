@@ -54,6 +54,15 @@ pub struct ReviewConfig {
     pub deny_terms: Vec<String>,
 }
 
+impl ReviewConfig {
+    /// Convert to AiConfig for the reviewer (reuses AI settings except model).
+    pub fn to_ai_config(&self, ai_config: &AiConfig) -> AiConfig {
+        let mut cfg = ai_config.clone();
+        cfg.model = self.model.clone();
+        cfg
+    }
+}
+
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
