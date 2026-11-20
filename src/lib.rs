@@ -12,8 +12,10 @@ pub mod state;
 // M2 modules
 pub mod ai_client;
 pub mod cache;
+pub mod decisions;
 pub mod digest;
 pub mod enrich;
+pub mod export;
 pub mod model;
 pub mod pickers;
 pub mod redact;
