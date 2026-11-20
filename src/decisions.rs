@@ -44,7 +44,7 @@ pub fn effective_decision(
                 .overview
                 .as_deref()
                 .unwrap_or(&project.overview);
-            let text_hash = crate::review_checks::compute_text_hash(published_text);
+            let text_hash = crate::export::compute_text_hash(published_text);
 
             if override_data.approved_hash.as_ref() == Some(&text_hash) {
                 Decision::Approved
@@ -65,7 +65,7 @@ pub fn is_stale(override_opt: Option<&ProjectDecision>, project: &ProjectOvervie
 /// Apply approve action.
 #[allow(dead_code)]
 pub fn apply_approve(mut overrides: Overrides, repo_id: &str, published_text: &str) -> Overrides {
-    let text_hash = crate::review_checks::compute_text_hash(published_text);
+    let text_hash = crate::export::compute_text_hash(published_text);
     let entry = overrides.projects.entry(repo_id.to_string()).or_default();
     entry.decision = Decision::Approved;
     entry.approved_hash = Some(text_hash);
@@ -80,7 +80,7 @@ pub fn apply_approve_with_suggestion(
     suggestion: &str,
     published_text: &str,
 ) -> Result<Overrides> {
-    let text_hash = crate::review_checks::compute_text_hash(published_text);
+    let text_hash = crate::export::compute_text_hash(published_text);
     let entry = overrides.projects.entry(repo_id.to_string()).or_default();
     entry.decision = Decision::Approved;
     entry.overview = Some(suggestion.to_string());
@@ -105,7 +105,7 @@ pub fn apply_edit(
         anyhow::bail!("Edited text has error-level checks: {:?}", checks);
     }
 
-    let text_hash = crate::review_checks::compute_text_hash(new_overview);
+    let text_hash = crate::export::compute_text_hash(new_overview);
     let entry = overrides.projects.entry(repo_id.to_string()).or_default();
     entry.decision = Decision::Approved;
     entry.overview = Some(new_overview.to_string());
@@ -164,7 +164,7 @@ pub fn narrative_effective_decision(
 ) -> Decision {
     match narrative_override.decision {
         Decision::Approved => {
-            let text_hash = crate::review_checks::compute_text_hash(current_narrative);
+            let text_hash = crate::export::compute_text_hash(current_narrative);
             if narrative_override.approved_hash.as_ref() == Some(&text_hash)
                 && narrative_override.approved_set_hash.as_deref() == Some(approved_set_hash)
             {
@@ -199,7 +199,7 @@ pub fn apply_narrative_approve(
     narrative_text: &str,
     approved_set_hash: &str,
 ) -> Overrides {
-    let text_hash = crate::review_checks::compute_text_hash(narrative_text);
+    let text_hash = crate::export::compute_text_hash(narrative_text);
     overrides.narrative.decision = Decision::Approved;
     overrides.narrative.approved_hash = Some(text_hash);
     overrides.narrative.approved_set_hash = Some(approved_set_hash.to_string());
@@ -221,7 +221,7 @@ pub fn apply_narrative_edit(
         anyhow::bail!("Edited narrative has error-level checks: {:?}", checks);
     }
 
-    let text_hash = crate::review_checks::compute_text_hash(new_summary);
+    let text_hash = crate::export::compute_text_hash(new_summary);
     overrides.narrative.decision = Decision::Approved;
     overrides.narrative.summary = Some(new_summary.to_string());
     overrides.narrative.approved_hash = Some(text_hash);
