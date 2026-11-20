@@ -194,6 +194,30 @@ impl HttpChatClient {
         self.throttle.wait();
         self.send_chat_request_with_retry(request)
     }
+    /// Get available models (sync version for CLI).
+    pub fn list_models_sync(&self) -> anyhow::Result<Vec<String>> {
+        self.throttle.wait();
+
+        let url = format!("{}/models", self.config.base_url);
+
+        let api_key = self.config.api_key()?;
+
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", api_key))
+            .send()
+            .map_err(|e| anyhow::anyhow!("HTTP request failed: {}", e))?;
+
+        if response.status().as_u16() == 401 {
+            return Err(anyhow::anyhow!("Unauthorized: API key may be invalid"));
+        }
+
+        let model_list: ModelList = response
+            .json()
+            .map_err(|e| anyhow::anyhow!("Failed to parse model list: {}", e))?;
+        Ok(model_list.data.into_iter().map(|m| m.id).collect())
+    }
 
     fn send_chat_request_with_retry(&self, request: &ChatRequest) -> anyhow::Result<ChatResponse> {
         let mut retries = 0u32;
