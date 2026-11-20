@@ -1,8 +1,13 @@
 //! Review code checks module - deterministic checks for M3.
 
+use crate::ai_client::HttpChatClient;
 use crate::config::ReviewConfig;
+use crate::export::compute_text_hash;
 use crate::facts::Facts;
-use crate::model::{Draft, ProjectOverview, ProjectReport, ReviewCheck, ReviewReport, Severity};
+use crate::model::{
+    AiReviewResult, Draft, ProjectOverview, ProjectReport, ReviewCheck, ReviewReport, Severity,
+};
+use crate::review_ai::{build_reviewer_request, call_reviewer};
 use anyhow::Context;
 use chrono::Utc;
 use regex::Regex;
@@ -427,14 +432,6 @@ fn is_fact_number(token: &str) -> bool {
     digits < alnum || digits >= 2
 }
 
-/// Compute SHA-256 hash of text.
-pub fn compute_text_hash(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
 /// Filter related projects to only exported ones.
 #[allow(dead_code)]
 pub fn filter_related(related: &[String], exported_repo_ids: &HashSet<String>) -> Vec<String> {
@@ -446,7 +443,12 @@ pub fn filter_related(related: &[String], exported_repo_ids: &HashSet<String>) -
 }
 
 /// Run review checks on all projects in a draft.
-pub fn run_review(config: &ReviewConfig, no_ai: bool, dry_run: bool) -> anyhow::Result<()> {
+pub fn run_review(
+    full_config: &crate::config::Config,
+    no_ai: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let config = &full_config.review;
     let draft_path = std::path::Path::new("data/enriched.draft.json");
     let facts_path = std::path::Path::new("data/facts.json");
 
@@ -490,8 +492,52 @@ pub fn run_review(config: &ReviewConfig, no_ai: bool, dry_run: bool) -> anyhow::
         }
 
         let ai_result = if !no_ai {
-            // TODO: Call AI reviewer
-            None
+            // Call AI reviewer
+            let claims_text: Vec<String> = project.claims.iter().map(|c| c.text.clone()).collect();
+            let evidence_texts: Vec<String> = project
+                .claims
+                .iter()
+                .flat_map(|c| &c.evidence)
+                .cloned()
+                .collect();
+
+            // Build cache key
+            let cache_input = format!(
+                "{}{}{}{}",
+                project.overview,
+                claims_text.join(""),
+                evidence_texts.join(""),
+                config.model
+            );
+            let cache_key = format!("{:x}", md5::compute(cache_input));
+
+            // Create client
+            let ai_config = config.to_ai_config(&full_config.ai);
+            let client = HttpChatClient::new(&ai_config).context("Failed to create AI client")?;
+
+            let request = build_reviewer_request(
+                &project.overview,
+                &claims_text,
+                &evidence_texts,
+                &checks,
+                config,
+            );
+
+            match call_reviewer(&client, &request, &cache_key, &ai_config, false) {
+                Ok(result) => Some(result),
+                Err(e) => {
+                    eprintln!("AI review failed for {}: {}", project.name, e);
+                    Some(AiReviewResult {
+                        claims: Vec::new(),
+                        jargon: Vec::new(),
+                        private: Vec::new(),
+                        suggested_overview: None,
+                        overall: "needs_attention".to_string(),
+                        failed: true,
+                        failure_reason: Some(e.to_string()),
+                    })
+                }
+            }
         } else {
             None
         };
