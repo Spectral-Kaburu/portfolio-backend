@@ -154,8 +154,8 @@ fn effective_decision(
     override_opt: Option<&ProjectDecision>,
     project: &ProjectOverview,
 ) -> crate::model::Decision {
+    use crate::export::compute_text_hash;
     use crate::model::Decision;
-    use crate::review_checks::compute_text_hash;
 
     match override_opt {
         Some(ov) => {
