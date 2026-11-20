@@ -230,8 +230,10 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
             if role == "review" {
                 review_ai::run_ai_models_review(&config).context("AI models review failed")?;
+            } else if role == "enrich" {
+                enrich::run_ai_models_enrich(&config).context("AI models enrich failed")?;
             } else {
-                println!("ai models --role enrich not yet implemented");
+                println!("Unknown role: {}. Use 'enrich' or 'review'", role);
             }
         }
         Commands::AiSelect { config, facts: _ } => {
@@ -245,12 +247,14 @@ fn main() -> Result<()> {
             dry_run,
             force: _,
         } => {
-            let _config = config::Config::load(&config)
+            let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
             if dry_run {
-                println!("enrich --dry-run command not yet implemented");
+                enrich::dry_run(std::path::Path::new("data/facts.json"), &config)
+                    .context("Dry run failed")?;
             } else {
-                println!("enrich command not yet implemented");
+                enrich::enrich(std::path::Path::new("data/facts.json"), &config)
+                    .context("Enrichment failed")?;
             }
         }
         Commands::ReviewRun {
@@ -266,8 +270,7 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            review_checks::run_review(&config.review, no_ai, dry_run)
-                .context("Review run failed")?;
+            review_checks::run_review(&config, no_ai, dry_run).context("Review run failed")?;
         }
         Commands::Review { config, report: _ } => {
             let _config = config::Config::load(&config)
