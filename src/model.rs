@@ -4,9 +4,11 @@
 //! RUST NOTE: These types are shared across multiple modules and must be
 //! serializable to JSON for the draft/review output formats.
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// Status based on last commit date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +109,25 @@ impl Default for Draft {
                 failure: None,
             },
         }
+    }
+}
+
+impl Draft {
+    /// Validate draft against JSON schema.
+    pub fn validate_schema(&self, schema_path: &Path) -> anyhow::Result<()> {
+        let schema_content = std::fs::read_to_string(schema_path)
+            .context(format!("Failed to read schema: {}", schema_path.display()))?;
+        let schema = jsonschema::Validator::new(&serde_json::from_str(&schema_content)?)
+            .context("Failed to compile JSON schema")?;
+
+        let instance =
+            serde_json::to_value(self).context("Failed to convert draft to JSON value")?;
+
+        if let Err(errors) = schema.validate(&instance) {
+            let error_msgs: Vec<String> = errors.map(|e| e.to_string()).collect();
+            anyhow::bail!("Schema validation failed: {}", error_msgs.join("; "));
+        }
+        Ok(())
     }
 }
 
