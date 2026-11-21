@@ -1,148 +1,122 @@
-# Audit Report: portfolio-engine (Final)
+# Audit Report: portfolio-engine (Round 4 re-verification)
 
 ## What this repo does
-This is a Rust CLI tool that scans your local git repositories, extracts facts about them (commits, languages, manifests), and will eventually use an AI to generate a natural-language portfolio overview. The pipeline is: `scan` → `enrich` (AI) → `review` (AI + human) → `emit` → `publish` to GitHub Pages. Currently only the `scan` phase (M1) is fully implemented. M2 (enrichment) and M3 (review) are stubbed out.
+A Rust CLI that scans local git repositories, extracts facts (commits, languages, manifests), and drives them through `scan` → `enrich` (AI) → `review` (AI + human) → `emit` → `publish` on GitHub Pages. M1 (scan) is complete and tested. M2 (enrichment) and M3 (review) were **implemented after round 3** (commits `dec8c21`, `0d54af8`) — the round-3 report's "entire pipeline stubbed" verdicts are stale; see the archive `AUDIT-REPORT.stale-round4.md`. What actually remains is missing wiring, absent spec gates in the validator, and untested acceptance criteria.
 
-**Load assumed:** One person running the CLI manually or via cron at 08:00. No concurrent users, no server.
+**Load assumed:** one person running the CLI manually or via cron at 08:00. One AI call per project. No concurrent users, no server.
 
----
-
-## Must Fix (Bugs, Security, Data Loss, Breaks at Load)
-
-**1. src/enrich.rs:22-31, 34-42** — Entire enrichment pipeline is stubbed  
-`enrich` and `enrich --dry-run` commands print "not implemented". Spec requires: build digest → call AI → validate response → cache → write `enriched.draft.json`.  
-**Fix:** Wire up `digest`, `redact`, `ai_client`, `cache`, `model` types per M2 spec.  
-**If skipped:** No AI enrichment at all; pipeline stops after `scan`.
-
-**2. src/review_ai.rs:9-12, 16-49, 51-77** — AI reviewer completely stubbed  
-All functions return dummy data. Spec requires: build reviewer request with evidence texts, call AI with caching, validate response (tolerant extraction, typed parse, one repair retry), fact-check suggestions.  
-**Fix:** Implement `build_reviewer_request`, `call_reviewer` (reuse M2 client/mock), `validate_ai_response`, `check_suggestion_facts`.  
-**If skipped:** `review run --no-ai` works but AI review skipped; no automated claim checking.
-
-**3. src/cache.rs:22-46** — Cache entirely stubbed  
-`new`, `get`, `set`, `make_key` do nothing. Spec requires file-based cache keyed by SHA-256 of `digest + prompt_version + model`.  
-**Fix:** Implement JSON file cache in `data/cache/` with stable keys.  
-**If skipped:** Every enrichment re-sends same digest to AI; wastes API quota and time.
-
-**4. src/pickers.rs:17-31** — Project selection for AI is stubbed  
-`pick_projects` and `load_selection` return empty. Spec requires interactive TUI for selecting projects for AI enrichment, saved to `overrides.toml`.  
-**Fix:** Implement using `dialoguer::MultiSelect` like `init.rs`.  
-**If skipped:** `ai select` command does nothing; no way to opt projects in/out of AI.
-
-**5. src/narrative.rs:9-12, 16-58** — Narrative generation stubbed  
-`generate_narrative` returns placeholder text. Spec requires: collect approved active project overviews + commit counts, call AI, run code checks + AI review, owner approval.  
-**Fix:** Implement per M3 spec.  
-**If skipped:** No recent-activity narrative on portfolio site.
-
-**6. src/review_ui.rs:11-295** — Interactive review loop is placeholder  
-`run_interactive_loop` prints but doesn't loop, read input, or write decisions. Spec requires clickable actions: Approve, Approve with suggestion, Edit, Hide, Skip, Quit, plus Featured/Built toggles, writing `overrides.toml` immediately.  
-**Fix:** Implement full TUI loop using `dialoguer`, call `decisions` functions.  
-**If skipped:** `review` command unusable; owner can't approve projects.
-
-**7. src/git.rs:7-19** — Missing git binary not handled gracefully  
-`run_git` assumes `git` is in PATH. Spec says "Fail with a clear message if `git` is missing."  
-**Fix:** Check `Command::new("git").arg("--version").status()` early and return specific error.  
-**If skipped:** Confusing error for users without git installed.
-
-**8. src/digest.rs:165-178** — `build_digest` ignores `max_bytes` cap  
-Spec requires: build digest → if too large, drop oldest commit subjects → then shorten README excerpt → then fail with error. Current code ignores the parameter.  
-**Fix:** Serialize, check length, iteratively truncate per strategy.  
-**If skipped:** Digest exceeds API token limit; AI call fails or truncates silently.
-
-**9. src/digest.rs:73-99** — Language filtering order wrong  
-`filter_languages` truncates to 3 *then* filters excluded languages. Spec says: filter out excluded → take top 3 → renormalize to 100%. If top 3 include "Other", you get fewer than 3 real languages.  
-**Fix:** Filter excluded first, then take top 3, then renormalize.  
-**If skipped:** Language shares don't sum to 1.0; "Other" silently drops data.
-
-**10. src/digest.rs:183-217** — Evidence map may not align with claims  
-`build_evidence_map` assigns E1, E2... sequentially to recent commits, then README, then manifests, then stats. But the AI's claims reference evidence by these IDs — if the order differs, resolution fails.  
-**Fix:** Define a fixed mapping order matching the prompt and document it.  
-**If skipped:** `evidence_unresolved` errors on valid claims; review blocks approval.
-
-**11. src/languages.rs:155** — Unknown extensions lost in digest  
-Files with unknown extensions map to "Other", which `filter_languages` excludes *before* renormalizing. Their byte count disappears.  
-**Fix:** Either keep "Other" in digest (with a note) or distribute its bytes proportionally.  
-**If skipped:** Language stats undercount; owner sees wrong primary languages.
-
-**12. Cargo.toml:24** — Unused dependency `hex`  
-Not imported anywhere in `src/`. Clippy warns.  
-**Fix:** Remove from `Cargo.toml`.  
-**If skipped:** Minor bloat; clippy noise.
+**Correction to the round-3 report:** M2/M3 are no longer stubbed. `src/enrich.rs` (555 lines, was 52) and `src/review_ai.rs` (521 lines, was 77) are implemented, `src/cache.rs` and `src/pickers.rs` are still stubs, `src/narrative.rs` and `src/review_ui.rs` are written but unreachable from `main.rs`.
 
 ---
 
-## Should Fix (Risky Code, Real Slowness, Duplication, Dead Code)
+## Must Fix
 
-**13. src/review_ai.rs** — Entire module is stubs (~77 lines)  
-**Fix:** Implement or delete.
+**1. `redact::redact` is never called (L2, data-leaving-the-machine).** Zero call sites outside `redact.rs`. M2 §40 requires redaction before anything leaves the machine; M3 criterion 3 requires request bodies redacted. `enrich.rs` and `review_ai.rs` build request bodies from raw facts.
 
-**14. src/narrative.rs** — Entire module is stubs (~69 lines)  
-**Fix:** Implement or delete.
+**2. Exit codes unimplemented.** No `process::exit` / `ExitCode` anywhere. Spec: 0 success, 1 fatal, 2 run completed but some reviewer calls failed, 3 (`review status` only) pending/stale remain.
 
-**15. src/review_ui.rs** — Large portions placeholder (~371 lines)  
-**Fix:** Implement.
+**3. `ai select` does nothing → `enrich` can enrich nothing end-to-end.** `main.rs` prints "not yet implemented"; `pickers.rs` is a stub. Without a way to write `ai = true` into `overrides.toml`, `enrich.rs:75` skips every project. **Highest user-visible blocker.**
 
-**16. src/cache.rs** — Entire module stubs (~57 lines)  
-**Fix:** Implement or delete.
+**4. `review` (interactive) unwired.** `review_ui::run_interactive_loop` is written but never called. Owner cannot approve anything, so `review export` produces nothing and M4 gets no input.
 
-**17. src/pickers.rs** — Entire module stubs (~41 lines)  
-**Fix:** Implement or delete.
+**5. `review status` unwired.** `decisions::run_status` is a stub. No table, no exit 3.
 
-**18. src/enrich.rs** — Entire module stubs (~52 lines)  
-**Fix:** Implement or delete.
+**6. `review narrative` unwired.** `narrative::run_narrative_review` prints "not fully implemented"; `generate_narrative` returns a placeholder string with no AI call.
+
+**7. Cache stubbed.** `cache.rs` `new`/`get`/`set`/`make_key` no-ops. `enrich.rs:274,291` and `review_ai.rs:142,170` call `Cache::new("data/cache")` and always miss. Every enrichment re-sends; M3 criterion 15 (second run = zero requests) fails.
+
+**8. Approve ignores error-level checks (review_ui.rs).** Spec: "Errors block approval until the text is edited. No error is overridable." Any project can be approved with `project_failed`/`evidence_unresolved`/`prose_lint`/`too_long`/`deny_term`/`related_dangling`.
+
+**9. Reviewer gets evidence refs instead of evidence texts (review_checks.rs).** `claim.evidence` strings (`E1`, `commit:abc…`) are passed where resolved evidence text from `facts.json` is required.
+
+**10. Reviewer validation gates missing (review_ai.rs).** No phrase-appearance check (invented jargon/private flags survive); `suggested_overview` not prose-linted or length-checked; `check_suggestion_facts` exists and is unit-tested but **never called**; verdict indices-in-range / one-per-claim unchecked; no `suggestion_rejected` recording.
+
+**11. `related` always empty in `reviewed.json` (export.rs).** `filter_related` matches project *names* against a set of `repo_id` values — never equal.
+
+**12. Narrative can never be exported (export.rs).** `build_reviewed_activity` passes `""` as `approved_set_hash`; `narrative_effective_decision` only matches an empty override → always `Stale` → `recent_activity: null`.
+
+**13. Dropped flags in `review run`.** `--force`, `--project`, `--allow-same-model`, `--facts`, `--draft`, `--overrides` bound to `_`. The same-model rule (refuse when `[review] model == [ai] model`; warn on shared provider prefix) is absent entirely.
+
+**14. `ai models --role review` has no picker and saves nothing.** Lists models, probes the *first*; `[review] model` never written to config.toml.
+
+**15. `evidence_unresolved` false positives.** `enrich.rs:329` sets evidence to `"E1"` when the model omits it; `evidence_resolves` doesn't recognize bare IDs → hard error on a valid claim.
+
+**16. Unknown extensions enter the language mix (languages.rs:155).** Mapped to `"Unknown"`, which `digest.rs`'s `EXCLUDED_LANGUAGES` omits (only `"Other"` is excluded) → they enter top-3 and shares.
+
+**17. `build_digest` ignores `max_bytes` (digest.rs).** No drop-oldest → shorten-README → fail strategy.
+
+**18. `save_overrides` destroys comments (decisions.rs).** `toml::to_string_pretty` re-serializes the whole file. Spec requires format-preserving edits; needs `toml_edit`.
+
+**19. Repo-id fallback non-portable (scan.rs).** `DefaultHasher` is stable per-process only, not across platforms/versions.
+
+**20. No `review.report.md`.** `review run --dry-run` prints "would have written" instead of the exact request bodies.
+
+**21. Remaining unwraps in `git.rs`.** `count.parse().unwrap_or(0)`; `from_timestamp(0,0).unwrap()` x2; `parts[1].lines().next().unwrap_or("")`.
+
+---
+
+## Should Fix
+
+**22. M3 acceptance criteria 1-18 largely untested.** No unit tests in `review_checks.rs` or `decisions.rs`; no mock reviewer for criteria 5/6/15; no deny-term sentinel test; no format-preserving TOML test. `decision` logic (criterion 7) is pure-function testable today but has zero tests.
+
+**23. No end-to-end mock test for `enrich` or the reviewer.** The M2 mock server exists (`tests/ai_client_tests.rs`) but is not exercised through the full request/response path.
+
+**24. `--force` never reaches the cache layer** — `call_enrichment`/`call_reviewer` receive hardcoded `false`.
+
+**25. Duplicated prose lint.** `export.rs` and `review_checks.rs` each hold their own copy of the six lint regexes; drift risk (`export.rs`'s hex regex is missing `(?i)` and the evidence-ref exclusion that `review_checks.rs` has).
 
 ---
 
 ## Nice to Have
 
-**19. src/git.rs:86,108,175,197,199** — Multiple iterator unwraps  
-`ts.lines().next().unwrap_or("0")`, `parts[1].lines().next().unwrap_or("")` — if git output format changes, these panic.  
-**Fix:** Use `if let Some(first) = lines.next()` pattern with proper errors.  
-**If skipped:** Git version upgrade could break scanner.
+**26. `docs/tutorial/03-review.md` (M3 Lesson 3) missing** — required by AGENTS.md; also M2/M3 rows absent from `docs/concepts.md` and `docs/rust-fun-facts.md`.
 
-**20. src/git.rs:36** — `lines().next().unwrap_or("")` on root commit  
-If `git rev-list --max-parents=0 HEAD` returns empty (no commits), `first_line` is `""`, repo_id becomes empty string. Fallback should use path hash per spec.  
-**Fix:** Check for empty output and compute path-based hash with `"id_source": "path"`.  
-**If skipped:** Empty repo_id breaks downstream sorting and joins.
+**27. `#[allow(dead_code)]` on `check_suggestion_facts`** signals an unwired gate — same root cause as #10.
 
-**21. src/facts.rs:8,23** — Strict RFC 3339 parsing (already tested)  
-Deserialization fails on malformed timestamps. This is correct per spec but worth noting.  
-**If skipped:** Corrupt `facts.json` fails fast; no silent corruption.
+**28. Strict RFC 3339 parsing in `facts.rs`** — correct per spec, fails fast on corrupt input.
 
 ---
 
-## Fixed in This Audit (Round 3 — Delegated)
+## Fixed Since Round 3 (re-verified)
 
-| ID | Finding | Fix Applied |
-|----|---------|-------------|
-| A-031 | `check_project` panic on missing `facts.json` | Signature changed to `Option<&Facts>`; evidence check skipped when None |
-| A-032 | `evidence_resolves` always returned `true` | Implemented: resolves `commit:<hash>` prefix, `readme`, `manifest:<kind>`, `stats`, `head`, `lang` |
-| A-033 | `related_dangling` compared repo_ids instead of names | Now builds set of project names from draft and compares against that |
-| A-034 | `uncovered_content_checks` false positives on sentence starts | Now flags only: numbers with units/2+ digits, capitalized words 3+ letters not in claims/name, excludes sentence-initial |
-| A-035 | URL credential regex missed `http://` and ports | Pattern updated to `https?://[^/:]+:[^@]+@` |
-| A-036 | Hex pattern case-sensitive; flagged evidence refs | Changed to `(?i)` case-insensitive; added `is_evidence_ref` helper to exclude `commit:`, `manifest:`, `readme`, `stats`, `head`, `lang` prefixes |
-| A-038 | OpenAI key pattern missed hyphens (`sk-proj-...`) | Added hyphen: `sk-[a-zA-Z0-9_\-]{20,}` |
-| A-039 | Status override not validated | Added `VALID_STATUSES = ["active","dormant","built"]`; falls back to computed status |
-| A-040 | Empty string overview override treated as valid | Added `.filter(|s| !s.is_empty())` before fallback to draft |
+| ID | Finding | Evidence |
+|----|---------|----------|
+| A-001 | `enrich` stub | Implemented, 555 lines; digest + evidence map + request + validation + draft write + schema check |
+| A-002 | Reviewer stub | Implemented, 521 lines; tolerant extract, typed parse, one repair retry |
+| A-020/A-021 | Dead code | `enrich.rs`, `review_ai.rs` now live |
+| A-006 (part) | Review UI placeholder | Loop body written with all six actions + featured/built toggles — never called from `main` |
+| A-006 (part) | Decision logic | `decisions.rs` pure functions implemented |
+| A-008/009/028 | Misleading CLI help | Resolved |
+| A-027 | Missing git binary | Specific "git binary not found" error |
+| A-037 | Unused `hex` dependency | Removed from Cargo.toml |
+| A-042 | Language filter order | filter → top-3 → renormalize (but "Unknown" still unexcluded) |
+| A-010..A-016, A-029, A-030 | Round-3 regex/parse/error fixes | Re-verified in current code |
+
+Carried over from round 3, still valid: A-031..A-040 (`Option<&Facts>` panic, `evidence_resolves`, `related_dangling` names, `uncovered_content_checks` refinement, URL-credential pattern, hex pattern + `is_evidence_ref`, OpenAI-key hyphens, status validation, empty-overview fallback).
 
 ---
 
 ## Verdict
-**Status: M1 complete, M2/M3 stubbed — P1 bugs in implemented code fixed.**
 
-The scanner (`scan`, `init`, `facts`, `git`, `languages`, `state`) is solid: all M1 acceptance criteria pass, tests are thorough, error handling uses `Result` properly, no `unwrap` in production paths. Privacy controls (redaction, allowlisted reads, no author data) are well-implemented.
+**Status: M1 complete; M2 implemented but unwired and unredacted; M3 implemented in modules, unreachable from the CLI; P1 bugs remain in export, review validation and review UI.**
 
-The enrichment (`enrich`, `digest`, `redact`, `ai_client`, `cache`, `pickers`) and review (`review_checks`, `review_ai`, `decisions`, `export`, `review_ui`, `narrative`) modules are stubs or partially implemented. **12 P0/P1 findings remain** (7 P0 stubs, 5 P1 bugs in digest/git/languages). The P0s are "feature not implemented" — the code simply doesn't exist yet.
+`scan`/`init`/`facts`/`git`/`languages`/`state` remain solid and well-tested. Round 3's privacy controls (redaction patterns, allowlisted reads, no author data) are intact — but redaction itself is now the largest gap: the function exists, is tested, and is never invoked on the AI path.
 
-**Lean findings:** 6 modules entirely dead code (`cache`, `pickers`, `enrich`, `review_ai`, `narrative`, plus large parts of `review_ui` = ~650+ lines) plus unused `hex` dependency. Fixing A-012 removes 1 dependency.
+`enrich` and `review_ai` are real implementations with real bugs in the validator gates, not stubs. The modules are unreachable end-to-end by the smallest set of blockers: **cache**, **pickers/`ai select`**, the **`review` and `review status` command wiring**, and **exit codes**. Fix those four and the M2→M3 pipeline runs; then the export bugs (#11, #12) and the approve gate (#8) determine whether the output is correct.
 
-**Round 3 summary:** 3 workers (w1-review_checks, w2-redact, w3-export) completed and merged. Fixed 10 P1 findings. All tests pass, `cargo fmt --check` and `cargo clippy -- -D warnings` clean (except unused `hex` dep).
+`review run --no-ai` is the only M3 sub-command that works today, and it still doesn't write `data/review.report.md`.
+
+**Lean findings:** ~220 lines of true dead code (`cache.rs` 57, `pickers.rs` 41, plus `check_suggestion_facts` + `narrative`'s 69 unwired stub lines). Everything else is implemented-but-unreachable.
+
+**Test state:** 43 + 50 unit, 6 + 16 integration, all green. `cargo fmt --check` and `cargo clippy -- -D warnings` clean.
 
 ---
 
 ## Not Checked
-- **Lenses L11 (knowledge adapters)**: Not applicable — no adapter pattern in this codebase.
-- **M4 (emit) and M5 (publish) specs**: Explicitly excluded per instructions.
-- **Integration of full pipeline**: No end-to-end test exists because M2/M3 aren't implemented.
-- **Real AI API calls**: All tests use mocks; no live network tests.
-- **Performance under load**: Not applicable for single-user CLI at this scale.
+
+- Live AI calls — mocks only; no network smoke test for `enrich` or the reviewer.
+- End-to-end `scan → enrich → review → export` — blocked by #3, #4, #5, #7.
+- Interactive TUI paths (`ai select`, `review`, `$EDITOR` edit) — no PTY harness.
+- Format-preserving TOML writes — no `toml_edit` dependency yet, so #18 is unimplemented.
+- M4 (emit) and M5 (publish) specs — excluded per instructions.
+- Performance under load — not applicable at this scale.
