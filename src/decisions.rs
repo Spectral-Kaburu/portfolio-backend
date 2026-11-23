@@ -153,6 +153,7 @@ pub fn effective_decision(
     }
 }
 /// Check if a project is stale.
+#[allow(dead_code)]
 pub fn is_stale(override_opt: Option<&ProjectDecision>, project: &ProjectOverview) -> bool {
     matches!(effective_decision(override_opt, project), Decision::Stale)
 }
@@ -213,6 +214,7 @@ pub fn apply_hide(mut overrides: Overrides, repo_id: &str) -> Overrides {
 }
 
 /// Apply skip action (no change).
+#[allow(dead_code)]
 pub fn apply_skip(overrides: Overrides, _repo_id: &str) -> Overrides {
     overrides
 }
@@ -236,6 +238,7 @@ pub fn apply_built_toggle(mut overrides: Overrides, repo_id: &str, built: bool) 
 }
 
 /// Apply order override.
+#[allow(dead_code)]
 pub fn apply_order(mut overrides: Overrides, repo_id: &str, order: i32) -> Overrides {
     let entry = overrides.projects.entry(repo_id.to_string()).or_default();
     entry.order = Some(order);
@@ -266,6 +269,7 @@ pub fn narrative_effective_decision(
 }
 
 /// Check if narrative is stale.
+#[allow(dead_code)]
 pub fn narrative_is_stale(
     narrative_override: &NarrativeDecision,
     current_narrative: &str,
@@ -278,6 +282,7 @@ pub fn narrative_is_stale(
 }
 
 /// Apply narrative approve.
+#[allow(dead_code)]
 pub fn apply_narrative_approve(
     mut overrides: Overrides,
     narrative_text: &str,
@@ -291,6 +296,7 @@ pub fn apply_narrative_approve(
 }
 
 /// Apply narrative edit.
+#[allow(dead_code)]
 pub fn apply_narrative_edit(
     mut overrides: Overrides,
     new_summary: &str,
@@ -312,6 +318,7 @@ pub fn apply_narrative_edit(
 }
 
 /// Apply narrative reject.
+#[allow(dead_code)]
 pub fn apply_narrative_reject(mut overrides: Overrides) -> Overrides {
     overrides.narrative.decision = Decision::Hidden;
     overrides
@@ -330,16 +337,25 @@ pub enum StatusOutcome {
 ///
 /// Any change to the approved set, or to any approved text, changes this hash,
 /// which is what makes the narrative's `approved_set_hash` a staleness signal.
+/// SHA-256 of the sorted approved repo_ids with the SHA-256 of their CURRENT
+/// published text (spec: `approved_set_hash` under `[narrative]`).
+///
+/// The current published text is hashed, not the stored `approved_hash`,
+/// because a project whose text changed without re-approval is exactly what
+/// must make the narrative stale. `effective_decision` marks that project
+/// stale, but the narrative needs its own signal: if it hashed the stored
+/// value, an owner editing an approved overview would leave a narrative that
+/// no longer matches the projects it describes.
+///
+/// Sorted by repo_id so the hash never depends on map iteration order.
 pub fn compute_approved_set_hash(overrides: &Overrides) -> String {
     let mut entries: Vec<(String, String)> = overrides
         .projects
         .iter()
         .filter(|(_, decision)| decision.decision == Decision::Approved)
         .map(|(repo_id, decision)| {
-            (
-                repo_id.clone(),
-                decision.approved_hash.clone().unwrap_or_default(),
-            )
+            let published = decision.overview.as_deref().unwrap_or_default();
+            (repo_id.clone(), crate::export::compute_text_hash(published))
         })
         .collect();
     entries.sort();
@@ -568,7 +584,9 @@ mod tests {
         let before = compute_approved_set_hash(&base);
 
         let mut changed = base.clone();
-        changed.projects.get_mut("repo/a").unwrap().approved_hash = Some("different".to_string());
+        // compute_approved_set_hash hashes the CURRENT published text (overview or draft),
+        // not the stored approved_hash. Changing the overview changes the hash.
+        changed.projects.get_mut("repo/a").unwrap().overview = Some("different text".to_string());
         assert_ne!(before, compute_approved_set_hash(&changed));
     }
 
