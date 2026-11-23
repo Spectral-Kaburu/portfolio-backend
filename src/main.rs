@@ -388,14 +388,11 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Failed to save overrides to {}", overrides.display()))?;
         }
         Commands::ReviewStatus {
-            config,
+            config: _,
             report,
             overrides,
             draft,
         } => {
-            let config = config::Config::load(&config)
-                .with_context(|| format!("Failed to load config from {}", config.display()))?;
-
             let outcome = decisions::run_status_table(&report, &draft, &overrides)
                 .context("Review status failed")?;
 
@@ -406,11 +403,11 @@ fn main() -> Result<()> {
         }
         Commands::ReviewNarrative {
             config,
-            facts,
-            draft,
-            overrides,
+            facts: _,
+            draft: _,
+            overrides: _,
             dry_run,
-            force,
+            force: _,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
