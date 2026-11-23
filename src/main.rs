@@ -129,6 +129,15 @@ enum Commands {
         /// Path to review report (default: data/review.report.json)
         #[arg(short, long, default_value = "data/review.report.json")]
         report: PathBuf,
+        /// Path to enriched draft (default: data/enriched.draft.json)
+        #[arg(short, long, default_value = "data/enriched.draft.json")]
+        draft: PathBuf,
+        /// Path to overrides file (default: overrides.toml)
+        #[arg(short, long, default_value = "overrides.toml")]
+        overrides: PathBuf,
+        /// Path to facts file (default: data/facts.json)
+        #[arg(short, long, default_value = "data/facts.json")]
+        facts: PathBuf,
     },
     /// Show review status table
     ReviewStatus {
@@ -319,33 +328,102 @@ fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
-        Commands::Review { config, report: _ } => {
-            let _config = config::Config::load(&config)
+        Commands::Review {
+            config,
+            report,
+            draft,
+            overrides,
+            facts,
+        } => {
+            let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            println!("review interactive command not yet implemented");
+
+            // Exit 1 (fatal) on a missing report: the owner must run `review run`
+            // first. The `?` above/here is what anyhow turns into exit code 1.
+            if !report.exists() {
+                anyhow::bail!(
+                    "No review report at {}. Run `review run` first.",
+                    report.display()
+                );
+            }
+            if !draft.exists() {
+                anyhow::bail!("No draft at {}. Run `enrich` first.", draft.display());
+            }
+            if !facts.exists() {
+                anyhow::bail!("No facts at {}. Run `scan` first.", facts.display());
+            }
+
+            let report_json = std::fs::read_to_string(&report)
+                .with_context(|| format!("Failed to read report from {}", report.display()))?;
+            let report: model::ReviewReport = serde_json::from_str(&report_json)
+                .with_context(|| format!("Failed to parse report from {}", report.display()))?;
+
+            let draft_json = std::fs::read_to_string(&draft)
+                .with_context(|| format!("Failed to read draft from {}", draft.display()))?;
+            let draft: model::Draft = serde_json::from_str(&draft_json)
+                .with_context(|| format!("Failed to parse draft from {}", draft.display()))?;
+
+            let facts_json = std::fs::read_to_string(&facts)
+                .with_context(|| format!("Failed to read facts from {}", facts.display()))?;
+            let facts = facts::Facts::from_json(&facts_json)
+                .with_context(|| format!("Failed to parse facts from {}", facts.display()))?;
+
+            let mut overrides_state = decisions::load_overrides(&overrides).with_context(|| {
+                format!("Failed to read overrides from {}", overrides.display())
+            })?;
+
+            review_ui::run_interactive_loop(
+                &report,
+                &draft,
+                &mut overrides_state,
+                &facts,
+                &config.review,
+            )
+            .context("Interactive review failed")?;
+
+            // Persist whatever the loop decided. run_interactive_loop saves per
+            // action already; this final write is idempotent and keeps the
+            // function's contract if a future action defers its write.
+            decisions::save_overrides(&overrides_state, &overrides)
+                .with_context(|| format!("Failed to save overrides to {}", overrides.display()))?;
         }
         Commands::ReviewStatus {
             config,
-            report: _,
-            overrides: _,
-            draft: _,
+            report,
+            overrides,
+            draft,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            decisions::run_status(&config.review).context("Review status failed")?;
+
+            let outcome = decisions::run_status_table(&report, &draft, &overrides)
+                .context("Review status failed")?;
+
+            // Exit 3 is specific to `review status`: pending or stale items remain.
+            if outcome == decisions::StatusOutcome::PendingOrStale {
+                std::process::exit(3);
+            }
         }
         Commands::ReviewNarrative {
             config,
-            facts: _,
-            draft: _,
-            overrides: _,
+            facts,
+            draft,
+            overrides,
             dry_run,
-            force: _,
+            force,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            narrative::run_narrative_review(&config.review, dry_run)
-                .context("Narrative review failed")?;
+            narrative::run_narrative_review(
+                &config.review,
+                &config.ai,
+                &facts,
+                &draft,
+                &overrides,
+                dry_run,
+                force,
+            )
+            .context("Narrative review failed")?;
         }
         Commands::ReviewExport {
             config,
