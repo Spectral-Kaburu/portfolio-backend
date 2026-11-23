@@ -48,6 +48,10 @@ pub fn build_reviewed_export(
 ) -> Result<ReviewedExport> {
     let mut exported_projects = Vec::new();
     let mut exported_repo_ids = HashSet::new();
+    // The set of names of the projects that made it into the export. `related`
+    // in the draft holds project *names*, while overrides and decisions are
+    // keyed by repo_id, so this is the set the filter must compare against.
+    let mut exported_names = HashSet::new();
 
     // Sort by order (unset last), then name
     let mut sorted_projects = draft.projects.clone();
@@ -75,6 +79,7 @@ pub fn build_reviewed_export(
         }
 
         exported_repo_ids.insert(repo_id.clone());
+        exported_names.insert(project.name.clone());
     }
 
     // Second pass: build exported projects with correct order
@@ -118,7 +123,7 @@ pub fn build_reviewed_export(
             .map(str::to_string)
             .unwrap_or_else(|| project.status.to_string());
 
-        let related = filter_related(&project.related, &exported_repo_ids);
+        let related = filter_related(&project.related, &exported_names);
 
         exported_projects.push(ReviewedProject {
             repo_id: repo_id.clone(),
@@ -131,12 +136,15 @@ pub fn build_reviewed_export(
         });
     }
 
-    // Build recent activity
-    let narrative_override = &overrides.narrative;
+    // Build recent activity from the approved narrative.
+    //
+    // The exported set is the source of truth for the set hash: it holds the
+    // repo_ids whose published text the approved narrative was written from.
+    let approved_set_hash = crate::decisions::compute_approved_set_hash(overrides);
     let recent_activity = build_reviewed_activity(
-        narrative_override,
+        &overrides.narrative,
         &draft.recent_activity,
-        &exported_repo_ids,
+        &approved_set_hash,
     );
 
     let export = ReviewedExport {
@@ -186,15 +194,19 @@ fn effective_decision(
 fn build_reviewed_activity(
     narrative_override: &crate::model::NarrativeDecision,
     draft_narrative: &crate::model::RecentActivity,
-    _exported_repo_ids: &HashSet<String>,
+    approved_set_hash: &str,
 ) -> Option<ReviewedActivity> {
     use crate::decisions::narrative_effective_decision;
     use crate::model::Decision;
 
+    // The narrative is stale when its own text changed (compared in
+    // `narrative_effective_decision` through the stored `approved_hash`)
+    // or when the approved set or any approved text changed, which shows
+    // up as a different `approved_set_hash` here.
     let decision = narrative_effective_decision(
         narrative_override,
         &draft_narrative.summary,
-        "", // approved_set_hash - would need to compute from overrides
+        approved_set_hash,
     );
 
     if decision == Decision::Approved {
@@ -219,11 +231,16 @@ pub fn compute_text_hash(text: &str) -> String {
 }
 
 /// Filter related projects to only exported ones.
+///
+/// `related` holds project **names** (see `ProjectOverview::related`), so the
+/// set it is compared against must hold names too. Passing repo_ids here made
+/// the filter reject everything, and a rejected entry would have leaked the
+/// name of a hidden project into `reviewed.json`.
 #[allow(dead_code)]
-pub fn filter_related(related: &[String], exported_repo_ids: &HashSet<String>) -> Vec<String> {
+pub fn filter_related(related: &[String], exported_names: &HashSet<String>) -> Vec<String> {
     related
         .iter()
-        .filter(|name| exported_repo_ids.contains(*name))
+        .filter(|name| exported_names.contains(*name))
         .cloned()
         .collect()
 }
@@ -407,77 +424,96 @@ pub fn run_export(config: &ReviewConfig, output_path: &std::path::Path) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Decision, ProjectStatus};
+    use crate::model::{Decision, NarrativeDecision, ProjectStatus, RecentActivity};
 
-    /// Test fixture: one dormant project with a known draft overview.
-    fn fixture() -> (Draft, ProjectOverview) {
-        let draft_text = "A tool that watches a folder and renames files.".to_string();
-        (
-            Draft::default(),
-            ProjectOverview {
-                repo_id: "r1".to_string(),
-                name: "Alpha".to_string(),
-                status: ProjectStatus::Dormant,
-                overview: draft_text.clone(),
-                claims: Vec::new(),
-                related: Vec::new(),
-                claims_dropped: 0,
-                failure: None,
-            },
-        )
+    /// One project with a clean, lint-free overview.
+    fn project(repo_id: &str, name: &str, related: Vec<&str>) -> ProjectOverview {
+        ProjectOverview {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            status: ProjectStatus::Active,
+            overview: format!("Studio tool for tracking {} work.", name.to_lowercase()),
+            claims: Vec::new(),
+            related: related.iter().map(|r| r.to_string()).collect(),
+            claims_dropped: 0,
+            failure: None,
+        }
     }
 
     /// Approved override whose hash matches the given published text.
-    fn approved(hash_text: &str, status: Option<&str>, overview: Option<&str>) -> ProjectDecision {
+    fn approved(hash_text: &str, overview: Option<&str>) -> ProjectDecision {
         ProjectDecision {
             ai: true,
             decision: Decision::Approved,
             approved_hash: Some(compute_text_hash(hash_text)),
             overview: overview.map(str::to_string),
-            status: status.map(str::to_string),
             ..ProjectDecision::default()
         }
     }
 
-    fn export_one(decision: ProjectDecision, project: ProjectOverview) -> ReviewedExport {
+    fn overrides_of(entries: Vec<(&str, ProjectDecision)>) -> Overrides {
         let mut overrides = Overrides::default();
-        overrides.projects.insert("r1".to_string(), decision);
-        let mut draft = Draft::default();
-        draft.projects.push(project);
-        build_reviewed_export(&draft, &overrides, None, &ReviewConfig::default())
+        for (repo_id, entry) in entries {
+            overrides.projects.insert(repo_id.to_string(), entry);
+        }
+        overrides
+    }
+
+    fn build(draft: &Draft, overrides: &Overrides) -> ReviewedExport {
+        build_reviewed_export(draft, overrides, None, &ReviewConfig::default())
             .expect("export builds")
+    }
+
+    fn export_json(export: &ReviewedExport) -> String {
+        serde_json::to_string(export).expect("serializes")
     }
 
     #[test]
     fn empty_overview_override_falls_back_to_draft() {
-        let (_, project) = fixture();
-        let export = export_one(approved(&project.overview, None, Some("")), project.clone());
+        let p = project("r1", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(p.clone());
+        let export = build(
+            &draft,
+            &overrides_of(vec![("r1", approved(&p.overview, Some("")))]),
+        );
         assert_eq!(export.projects.len(), 1);
-        assert_eq!(export.projects[0].overview, project.overview);
+        assert_eq!(export.projects[0].overview, p.overview);
     }
 
     #[test]
     fn invalid_status_override_falls_back_to_computed() {
-        let (_, project) = fixture();
-        let export = export_one(approved(&project.overview, Some("shipped"), None), project);
-        assert_eq!(export.projects.len(), 1);
-        assert_eq!(export.projects[0].status, "dormant");
+        let p = project("r1", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(p.clone());
+        let mut entry = approved(&p.overview, None);
+        entry.status = Some("shipped".to_string());
+        let export = build(&draft, &overrides_of(vec![("r1", entry)]));
+        assert_eq!(export.projects[0].status, "active");
     }
 
     #[test]
     fn valid_status_override_is_honored() {
-        let (_, project) = fixture();
-        let export = export_one(approved(&project.overview, Some("built"), None), project);
-        assert_eq!(export.projects.len(), 1);
+        let p = project("r1", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(p.clone());
+        let mut entry = approved(&p.overview, None);
+        entry.status = Some("built".to_string());
+        let export = build(&draft, &overrides_of(vec![("r1", entry)]));
         assert_eq!(export.projects[0].status, "built");
     }
 
     #[test]
     fn non_empty_overview_override_is_honored() {
-        let (_, project) = fixture();
-        let export = export_one(
-            approved("Owner edited text", None, Some("Owner edited text")),
-            project,
+        let p = project("r1", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(p.clone());
+        let export = build(
+            &draft,
+            &overrides_of(vec![(
+                "r1",
+                approved("Owner edited text", Some("Owner edited text")),
+            )]),
         );
         assert_eq!(export.projects.len(), 1);
         assert_eq!(export.projects[0].overview, "Owner edited text");
@@ -487,10 +523,264 @@ mod tests {
     /// override status also accepted by the schema's enum.
     #[test]
     fn export_validates_against_reviewed_schema() {
-        let (_, project) = fixture();
-        let export = export_one(approved(&project.overview, Some("built"), None), project);
+        let p = project("r1", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(p.clone());
+        let mut entry = approved(&p.overview, None);
+        entry.status = Some("built".to_string());
+        let export = build(&draft, &overrides_of(vec![("r1", entry)]));
 
         let schema_path = Path::new("schemas/reviewed.schema.json");
         validate_reviewed_schema(&export, schema_path).expect("export matches schema");
+    }
+
+    /// `related` holds project names, so the exported set must be compared by
+    /// name: an approved name survives, a hidden or pending name is dropped.
+    #[test]
+    fn related_keeps_only_exported_project_names() {
+        let alpha = project("repo-alpha", "Alpha", vec!["Beta", "Gamma"]);
+        let beta = project("repo-beta", "Beta", vec!["Alpha"]);
+        let gamma = project("repo-gamma", "Gamma", vec!["Alpha"]);
+        let mut draft = Draft::default();
+        draft
+            .projects
+            .extend([alpha.clone(), beta.clone(), gamma.clone()]);
+
+        // Gamma is hidden, Beta approved, Alpha approved.
+        let mut gamma_entry = ProjectDecision::default();
+        gamma_entry.decision = Decision::Hidden;
+        let overrides = overrides_of(vec![
+            ("repo-alpha", approved(&alpha.overview, None)),
+            ("repo-beta", approved(&beta.overview, None)),
+            ("repo-gamma", gamma_entry),
+        ]);
+
+        let export = build(&draft, &overrides);
+        assert_eq!(export.projects.len(), 2);
+
+        let alpha_out = export
+            .projects
+            .iter()
+            .find(|p| p.name == "Alpha")
+            .expect("Alpha exported");
+        assert_eq!(alpha_out.related, vec!["Beta".to_string()]);
+        assert!(!alpha_out.related.contains(&"Gamma".to_string()));
+
+        // The filtered function itself must reject names, not repo_ids.
+        let names: HashSet<String> = export.projects.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(
+            filter_related(&["Beta".to_string(), "Gamma".to_string()], &names),
+            vec!["Beta".to_string()]
+        );
+        let ids: HashSet<String> = export.projects.iter().map(|p| p.repo_id.clone()).collect();
+        assert!(filter_related(&["Beta".to_string()], &ids).is_empty());
+    }
+
+    /// A hidden project's name may appear nowhere in the exported JSON.
+    #[test]
+    fn hidden_project_name_absent_from_whole_export() {
+        let alpha = project("repo-alpha", "Alpha", vec!["Ghost"]);
+        let ghost = project("repo-ghost", "Ghost", vec!["Alpha"]);
+        let mut draft = Draft::default();
+        draft.projects.extend([alpha.clone(), ghost.clone()]);
+        draft.recent_activity = RecentActivity {
+            summary: "Recent activity across Alpha and Ghost.".to_string(),
+            claims: Vec::new(),
+            failure: None,
+        };
+
+        let mut ghost_entry = ProjectDecision::default();
+        ghost_entry.decision = Decision::Hidden;
+        let mut overrides = overrides_of(vec![
+            ("repo-alpha", approved(&alpha.overview, None)),
+            ("repo-ghost", ghost_entry),
+        ]);
+
+        // The generated narrative still names the hidden project (it came from
+        // the M2 draft), and it is neither approved nor fresh, so export must
+        // leave it out rather than publish that name.
+        let export = build(&draft, &overrides);
+        let json = export_json(&export);
+        assert!(!json.contains("Ghost"), "hidden name leaked: {}", json);
+        assert!(export.recent_activity.is_none());
+
+        // Even an approved narrative that was not refreshed after the hide (its
+        // set hash predates it) is stale, so the name stays out.
+        let stale_overrides = crate::decisions::apply_narrative_approve(
+            overrides.clone(),
+            &draft.recent_activity.summary,
+            "before-the-hide",
+        );
+        let export = build(&draft, &stale_overrides);
+        assert!(!export_json(&export).contains("Ghost"));
+        assert!(export.recent_activity.is_none());
+    }
+
+    /// Without a correct approved_set_hash the narrative can never be approved,
+    /// so a stale or unapproved one must yield `recent_activity: null`.
+    #[test]
+    fn unapproved_narrative_yields_null_recent_activity() {
+        let alpha = project("repo-alpha", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(alpha.clone());
+        draft.recent_activity = RecentActivity {
+            summary: "Worked on Alpha.".to_string(),
+            claims: Vec::new(),
+            failure: None,
+        };
+
+        // No [narrative] override at all.
+        let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
+        let export = build(&draft, &overrides);
+        assert!(export.recent_activity.is_none());
+
+        // Approved, but the approved set hash does not match -> stale.
+        let mut overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
+        overrides.narrative = NarrativeDecision {
+            decision: Decision::Approved,
+            approved_hash: Some(compute_text_hash(&draft.recent_activity.summary)),
+            approved_set_hash: Some("deadbeef".to_string()),
+            summary: None,
+        };
+        let export = build(&draft, &overrides);
+        assert!(export.recent_activity.is_none());
+
+        // Approved with the right set hash -> exported.
+        let mut overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
+        let set_hash = crate::decisions::compute_approved_set_hash(&overrides);
+        overrides.narrative = NarrativeDecision {
+            decision: Decision::Approved,
+            approved_hash: Some(compute_text_hash(&draft.recent_activity.summary)),
+            approved_set_hash: Some(set_hash),
+            summary: None,
+        };
+        let export = build(&draft, &overrides);
+        let activity = export.recent_activity.as_ref().expect("narrative approved");
+        assert_eq!(activity.summary, "Worked on Alpha.");
+
+        // An owner-edited summary replaces the generated one.
+        let mut overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
+        let set_hash = crate::decisions::compute_approved_set_hash(&overrides);
+        // The hash lives in the *generated* text, but the exported text is the
+        // override's summary, so the staleness comparison must use the draft
+        // text. An edit therefore always reads as stale until `review
+        // narrative` re-approves it, which is the intended safety.
+        overrides.narrative = crate::decisions::apply_narrative_edit(
+            overrides.clone(),
+            "Owner edited narrative.",
+            |_| Vec::new(),
+        )
+        .expect("edit applies")
+        .narrative
+        .clone();
+        overrides.narrative.approved_set_hash = Some(set_hash.clone());
+        let export = build(&draft, &overrides);
+        assert!(export.recent_activity.is_none());
+
+        // Re-approving the generated text with the same set hash publishes the
+        // owner-edited summary instead of the draft's.
+        overrides.narrative = crate::decisions::apply_narrative_approve(
+            overrides.clone(),
+            &draft.recent_activity.summary,
+            &set_hash,
+        )
+        .narrative
+        .clone();
+        let export = build(&draft, &overrides);
+        assert_eq!(
+            export.recent_activity.as_ref().map(|a| a.summary.as_str()),
+            Some("Owner edited narrative.")
+        );
+    }
+
+    /// The approved set hash changes when any approved text changes.
+    #[test]
+    fn approved_set_hash_tracks_approved_text() {
+        let alpha = project("repo-alpha", "Alpha", vec![]);
+        let beta = project("repo-beta", "Beta", vec![]);
+        let mut overrides = overrides_of(vec![
+            ("repo-alpha", approved(&alpha.overview, None)),
+            ("repo-beta", approved(&beta.overview, None)),
+        ]);
+        let ids: HashSet<String> = ["repo-alpha", "repo-beta"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let first = crate::decisions::compute_approved_set_hash(&overrides);
+
+        // Owner re-edits Alpha's published text -> different hash.
+        overrides.projects.insert(
+            "repo-alpha".to_string(),
+            approved("Another look at Alpha.", Some("Another look at Alpha.")),
+        );
+        let second = crate::decisions::compute_approved_set_hash(&overrides);
+        assert_ne!(first, second);
+
+        // Same text again -> same hash, so unchanged text does not look stale.
+        let mut again = overrides_of(vec![
+            (
+                "repo-alpha",
+                approved("Another look at Alpha.", Some("Another look at Alpha.")),
+            ),
+            ("repo-beta", approved(&beta.overview, None)),
+        ]);
+        again.projects.insert(
+            "repo-alpha".to_string(),
+            approved("Another look at Alpha.", Some("Another look at Alpha.")),
+        );
+        assert_eq!(second, crate::decisions::compute_approved_set_hash(&again));
+    }
+
+    /// Sorting honours `order` ascending, unset last, then name.
+    #[test]
+    fn projects_sorted_by_order_then_name() {
+        let alpha = project("repo-alpha", "Alpha", vec![]);
+        let beta = project("repo-beta", "Beta", vec![]);
+        let gamma = project("repo-gamma", "Gamma", vec![]);
+        let delta = project("repo-delta", "Delta", vec![]);
+        let mut draft = Draft::default();
+        draft
+            .projects
+            .extend([alpha.clone(), beta.clone(), gamma.clone(), delta.clone()]);
+
+        let mut with_order = approved(&alpha.overview, None);
+        with_order.order = Some(2);
+        let mut explicit_zero = approved(&gamma.overview, None);
+        explicit_zero.order = Some(0);
+        let overrides = overrides_of(vec![
+            ("repo-alpha", with_order),
+            ("repo-beta", approved(&beta.overview, None)),
+            ("repo-gamma", explicit_zero),
+            ("repo-delta", approved(&delta.overview, None)),
+        ]);
+
+        let export = build(&draft, &overrides);
+        let names: Vec<&str> = export.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Gamma", "Alpha", "Beta", "Delta"]);
+    }
+
+    /// Export must fail with a fatal error when any included text has an
+    /// error-level check.
+    #[test]
+    fn run_export_error_checks_rejects_bad_text() {
+        let alpha = project("repo-alpha", "Alpha", vec![]);
+        let mut draft = Draft::default();
+        draft.projects.push(alpha.clone());
+        let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
+        let clean = build(&draft, &overrides);
+        assert!(run_export_error_checks(&clean, &ReviewConfig::default()).is_empty());
+
+        let mut bad = clean.clone();
+        bad.projects[0].overview =
+            "Renames files with the api_key: abc123def456 pattern.".to_string();
+        let checks = run_export_error_checks(&bad, &ReviewConfig::default());
+        assert!(checks.iter().any(|c| c.code == "prose_lint"));
+
+        // The narrative text is checked too, so a lint hit there also blocks.
+        let mut long = clean.clone();
+        long.recent_activity = Some(ReviewedActivity {
+            summary: "See https://example.com for details".to_string(),
+        });
+        assert!(!run_export_error_checks(&long, &ReviewConfig::default()).is_empty());
     }
 }
