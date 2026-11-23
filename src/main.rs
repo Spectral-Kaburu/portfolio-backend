@@ -295,7 +295,7 @@ fn main() -> Result<()> {
             facts: _,
             draft: _,
             overrides: _,
-            project: _,
+            project,
             no_ai,
             dry_run,
             force,
@@ -303,8 +303,21 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            review_checks::run_review(&config, no_ai, dry_run, force, allow_same_model)
-                .context("Review run failed")?;
+            let outcome = review_checks::run_review(
+                &config,
+                no_ai,
+                dry_run,
+                force,
+                allow_same_model,
+                project.as_deref(),
+            )
+            .context("Review run failed")?;
+            if outcome == review_checks::RunReviewOutcome::ReviewerFailed {
+                // Exit code 2: the run finished, but at least one reviewer call
+                // failed. Fatal errors (config, missing draft) are the `?`
+                // above, which anyhow's main turns into exit code 1.
+                std::process::exit(2);
+            }
         }
         Commands::Review { config, report: _ } => {
             let _config = config::Config::load(&config)

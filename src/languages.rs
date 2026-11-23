@@ -152,7 +152,10 @@ pub fn detect_languages(repo_path: &Path, tracked_files: &[String]) -> Result<Ve
                 .unwrap_or("")
                 .to_lowercase();
 
-            let lang = ext_map.get(ext.as_str()).unwrap_or(&"Unknown");
+            // Unmapped extensions become "Other", which digest.rs's
+            // EXCLUDED_LANGUAGES drops: an unknown extension must not
+            // enter the AI-visible language mix.
+            let lang = ext_map.get(ext.as_str()).unwrap_or(&"Other");
             *lang_bytes.entry(lang.to_string()).or_insert(0) += size;
             total_bytes += size;
         }

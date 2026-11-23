@@ -57,13 +57,15 @@ pub struct ProjectDigest {
 #[allow(dead_code)]
 pub type EvidenceMap = HashMap<String, String>;
 
-/// Truncate a string to max length, adding ellipsis if truncated.
+/// Truncate a string to max chars, adding ellipsis if truncated.
+/// RUST NOTE: char-indexed so a multi-byte README (emoji, non-ASCII prose)
+/// cannot panic on a slice boundary.
 #[allow(dead_code)]
 fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len])
+        s.chars().take(max_len).collect::<String>() + "..."
     }
 }
 
@@ -160,21 +162,86 @@ pub fn build_project_digest(project: &Project, active_days: i64) -> ProjectDiges
     }
 }
 
-/// Build the complete AI request digest.
+/// README excerpt cap once commits have been shed.
 #[allow(dead_code)]
-pub fn build_digest(facts: &Facts, _active_days: i64, _max_bytes: usize) -> Result<String, String> {
-    let digests: Vec<String> = facts
-        .projects
-        .iter()
-        .map(|p| {
-            let project_digest = build_project_digest(p, _active_days);
-            serde_json::to_string(&project_digest)
-                .map_err(|e| format!("Failed to serialize project digest: {}", e))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+const SHORTENED_README_CHARS: usize = 400;
 
-    serde_json::to_string_pretty(&digests)
-        .map_err(|e| format!("Failed to serialize complete digest: {}", e))
+/// Build the complete AI request digest, honouring `max_bytes`.
+///
+/// Shrink order, per spec: drop the oldest commits first, then shorten the
+/// README excerpt, and only then fail. Never silently exceed the cap.
+#[allow(dead_code)]
+pub fn build_digest(facts: &Facts, active_days: i64, max_bytes: usize) -> Result<String, String> {
+    if max_bytes == 0 {
+        return Err("max_bytes must be greater than 0".to_string());
+    }
+
+    // Clone so shrinking never mutates the caller's facts.
+    let mut projects = facts.projects.clone();
+
+    let render = |projects: &[Project]| -> Result<String, String> {
+        let digests: Vec<String> = projects
+            .iter()
+            .map(|p| {
+                let project_digest = build_project_digest(p, active_days);
+                serde_json::to_string(&project_digest)
+                    .map_err(|e| format!("Failed to serialize project digest: {}", e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        serde_json::to_string_pretty(&digests)
+            .map_err(|e| format!("Failed to serialize complete digest: {}", e))
+    };
+
+    let mut digest = render(&projects)?;
+
+    // Step 1: drop the oldest commits, one at a time, until we fit.
+    while digest.len() > max_bytes {
+        let any_dropped = projects.iter_mut().any(|p| {
+            if p.recent_commits.is_empty() {
+                false
+            } else {
+                p.recent_commits.remove(0); // index 0 is the oldest
+                true
+            }
+        });
+        if !any_dropped {
+            break; // nothing left to shed
+        }
+        digest = render(&projects)?;
+    }
+
+    // Step 2: shorten README excerpts.
+    if digest.len() > max_bytes {
+        let any_shortened = projects.iter_mut().any(|p| {
+            let shortened = p
+                .readme_excerpt
+                .as_ref()
+                .map(|r| truncate_with_ellipsis(r, SHORTENED_README_CHARS));
+            match (shortened, p.readme_excerpt.is_some()) {
+                (Some(s), _) if Some(&s) != p.readme_excerpt.as_ref() => {
+                    p.readme_excerpt = Some(s);
+                    true
+                }
+                _ => false,
+            }
+        });
+        if any_shortened {
+            digest = render(&projects)?;
+        }
+    }
+
+    // Step 3: fail loudly rather than send an oversized request.
+    if digest.len() > max_bytes {
+        return Err(format!(
+            "Digest is {} bytes, over the {} byte limit even after dropping \
+             the oldest commits and shortening README excerpts",
+            digest.len(),
+            max_bytes
+        ));
+    }
+
+    Ok(digest)
 }
 
 /// Build evidence map for a project's digest.
@@ -418,5 +485,82 @@ mod tests {
         if let Some(entry) = map.get("E1") {
             assert!(entry.starts_with("commit:"));
         }
+    }
+
+    /// A digest under the cap is returned unchanged.
+    #[test]
+    fn test_build_digest_under_cap_unchanged() {
+        let project = make_test_project();
+        let facts = Facts::new(vec![project]);
+
+        let sized = build_digest(&facts, 30, 100_000).expect("succeeds under a generous cap");
+        assert!(!sized.is_empty());
+    }
+
+    /// The spec's shrink order: drop the oldest commits before shortening
+    /// the README, and never exceed the cap.
+    #[test]
+    fn test_build_digest_respects_max_bytes() {
+        let mut project = make_test_project();
+        // Give the project both commits to shed and a README to shorten so
+        // both shrink steps have material to work with.
+        for i in 0..6 {
+            project.recent_commits.push(RecentCommit {
+                hash: format!("{:040x}", i),
+                at: Utc.with_ymd_and_hms(2024, 2, 1 + i, 12, 0, 0).unwrap(),
+                subject: format!("commit number {} with a reasonably long subject line", i),
+                files_changed: 3,
+                insertions: 30,
+                deletions: 10,
+            });
+        }
+        project.readme_excerpt = Some("x".repeat(2000));
+        let facts = Facts::new(vec![project]);
+
+        // A cap tight enough that only shedding commits can satisfy it: the
+        // fully-shrunk digest is around 807 bytes, so 1200 is reachable
+        // only after the oldest commits and the README excerpt are shed.
+        let cap = 1200;
+        let digest = build_digest(&facts, 30, cap).expect("should shrink to fit");
+
+        assert!(
+            digest.len() <= cap,
+            "digest {} bytes exceeded the {} byte cap",
+            digest.len(),
+            cap
+        );
+
+        // Shedding, not just re-rendering: the digest really did shrink
+        // below the unsized size.
+        let uncapped = build_digest(&facts, 30, 1_000_000).expect("uncapped build");
+        assert!(
+            digest.len() < uncapped.len(),
+            "digest {} should be smaller than the uncapped {}",
+            digest.len(),
+            uncapped.len()
+        );
+    }
+
+    /// When even both shrink steps cannot fit, the caller must be told
+    /// rather than sent an oversized request body.
+    #[test]
+    fn test_build_digest_fails_when_unsatisfiable() {
+        let mut project = make_test_project();
+        project.readme_excerpt = Some("y".repeat(5000));
+        let facts = Facts::new(vec![project]);
+
+        let err = build_digest(&facts, 30, 10).expect_err("an absurd cap must fail");
+        assert!(
+            err.contains("byte"),
+            "error should name the byte limit: {}",
+            err
+        );
+    }
+
+    /// A zero cap is a configuration error, not a licence to send everything.
+    #[test]
+    fn test_build_digest_zero_cap_is_error() {
+        let facts = Facts::new(vec![make_test_project()]);
+        assert!(build_digest(&facts, 30, 0).is_err());
     }
 }

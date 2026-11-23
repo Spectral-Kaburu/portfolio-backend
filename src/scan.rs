@@ -111,15 +111,7 @@ fn process_repo(repo_path: &Path, config: &Config, state: &State) -> Result<Proj
     // Get repo_id from root commit
     let (repo_id, id_source) = match git::get_root_commit(repo_path) {
         Ok(root_commit) if !root_commit.is_empty() => (root_commit, None),
-        _ => {
-            // Fallback: hash of directory name
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            repo_path.hash(&mut hasher);
-            let hash = format!("{:x}", hasher.finish())[..12].to_string();
-            (hash, Some("path".to_string()))
-        }
+        _ => fallback_repo_id(repo_path),
     };
 
     let name = repo_path
@@ -241,4 +233,46 @@ fn is_tracked(repo_path: &Path, file: &str) -> Result<bool> {
 
     // git check-ignore returns 0 if ignored, 1 if not ignored
     Ok(!output.status.success())
+}
+
+/// Fallback repo_id for a path with no root commit (e.g. an empty repo).
+///
+/// RUST NOTE: sha256 is required here. `std`'s `DefaultHasher` is only
+/// stable within one process and one Rust version, so it would change the
+/// id across machines/upgrades and silently orphan an owner's approvals,
+/// cache entries and `related` links in overrides.toml.
+fn fallback_repo_id(repo_path: &Path) -> (String, Option<String>) {
+    use sha2::{Digest, Sha256};
+    let path_string = repo_path.to_string_lossy();
+    let digest = Sha256::digest(path_string.as_bytes());
+    let hash = format!("{:x}", digest)[..12].to_string();
+    (hash, Some("path".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fallback_repo_id_is_stable_for_the_same_path() {
+        let path = Path::new("/home/someone/projects/demo");
+        let first = fallback_repo_id(path);
+        let second = fallback_repo_id(path);
+        assert_eq!(first, second);
+        assert_eq!(first.1.as_deref(), Some("path"));
+    }
+
+    #[test]
+    fn test_fallback_repo_id_is_12_hex_chars() {
+        let (id, _) = fallback_repo_id(Path::new("/tmp/empty-repo"));
+        assert_eq!(id.len(), 12);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_fallback_repo_id_differs_per_path() {
+        let a = fallback_repo_id(Path::new("/tmp/repo-a"));
+        let b = fallback_repo_id(Path::new("/tmp/repo-b"));
+        assert_ne!(a.0, b.0);
+    }
 }

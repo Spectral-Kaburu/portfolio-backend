@@ -64,7 +64,11 @@ pub fn get_commit_count(dir: &Path) -> Result<u32> {
 
     if output.status.success() {
         let count = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(count.parse().unwrap_or(0))
+        // Silently defaulting to 0 would hide a corrupted git output as
+        // "no commits", which makes the scan lie about a real repository.
+        count
+            .parse()
+            .context("Failed to parse commit count from git")
     } else {
         Ok(0)
     }
@@ -88,8 +92,11 @@ pub fn get_first_commit_at(dir: &Path) -> Result<String> {
             .context("Invalid timestamp")?
             .to_rfc3339())
     } else {
-        // Return epoch for empty repos
-        Ok(chrono::DateTime::from_timestamp(0, 0).unwrap().to_rfc3339())
+        // Return epoch for empty repos. 0 is always a valid timestamp, so
+        // this cannot fail; the expect names that invariant for readers.
+        Ok(chrono::DateTime::from_timestamp(0, 0)
+            .expect("epoch 0 is a valid chrono timestamp")
+            .to_rfc3339())
     }
 }
 
@@ -111,7 +118,9 @@ pub fn get_last_commit_at(dir: &Path) -> Result<String> {
             .to_rfc3339())
     } else {
         // Return epoch for empty repos
-        Ok(chrono::DateTime::from_timestamp(0, 0).unwrap().to_rfc3339())
+        Ok(chrono::DateTime::from_timestamp(0, 0)
+            .expect("epoch 0 is a valid chrono timestamp")
+            .to_rfc3339())
     }
 }
 
@@ -186,7 +195,9 @@ fn parse_recent_commits(dir: &Path, output: &str) -> Result<Vec<RecentCommit>> {
             continue;
         }
         let hash = parts[0].chars().take(12).collect::<String>();
-        let subject = parts[1].lines().next().unwrap_or("").to_string();
+        // An empty subject is legal; default it to an empty string rather than
+        // panicking on a commit whose subject line is blank.
+        let subject = parts[1].lines().next().unwrap_or_default().to_string();
 
         let ts_output = run_git_for_commit(dir, &hash)?;
         let timestamp: i64 = ts_output

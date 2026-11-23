@@ -532,14 +532,39 @@ pub fn filter_related(related: &[String], exported_repo_ids: &HashSet<String>) -
         .collect()
 }
 
+/// Outcome of a `review run`, mapping to the process exit code.
+///
+/// `Ok` means the run finished and every reviewer call succeeded (or none was
+/// attempted). `ReviewerFailed` means the run completed but at least one AI
+/// reviewer call failed, which the CLI turns into exit code 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunReviewOutcome {
+    Ok,
+    ReviewerFailed,
+}
+
 /// Run review checks on all projects in a draft.
+///
+/// `project_filter`, when set, keeps only the project whose name matches it
+/// (case-insensitively). A filter that matches nothing is an error that names
+/// the filter and lists the available project names, so the owner can fix the
+/// typo without guessing.
+///
+/// `dry_run` prints the exact redacted reviewer request body for each project
+/// and then sends nothing and writes nothing: no report, no cache entry. The
+/// API key is part of the client, not the request body, so it can never appear
+/// in what is printed.
+///
+/// Any reviewer failure (an API error or the same-model refusal) yields
+/// `ReviewerFailed`; the process exit code lives in `main.rs`.
 pub fn run_review(
     full_config: &crate::config::Config,
     no_ai: bool,
     dry_run: bool,
     force: bool,
     allow_same_model: bool,
-) -> anyhow::Result<()> {
+    project_filter: Option<&str>,
+) -> anyhow::Result<RunReviewOutcome> {
     let config = &full_config.review;
     let draft_path = std::path::Path::new("data/enriched.draft.json");
     let facts_path = std::path::Path::new("data/facts.json");
@@ -563,11 +588,45 @@ pub fn run_review(
 
     let mut project_reports = Vec::new();
 
+    // Set when any AI reviewer call failed, for the exit-2 outcome.
+    let mut reviewer_failed = false;
+
     // The related check compares against project names in the draft.
     let draft_names: std::collections::HashSet<String> =
         draft.projects.iter().map(|p| p.name.clone()).collect();
 
-    for project in &draft.projects {
+    // `--project <name>`: review one project only. Matching is
+    // case-insensitive so "myproject" selects "My Project". No match is a user
+    // error, not an empty run, so it names the filter and lists the options.
+    let selected: Vec<&ProjectOverview> = match project_filter {
+        Some(name) => {
+            let wanted = name.trim().to_lowercase();
+            let mut matched: Vec<&ProjectOverview> = draft
+                .projects
+                .iter()
+                .filter(|p| p.name.to_lowercase() == wanted)
+                .collect();
+            if matched.is_empty() {
+                let mut available: Vec<&str> =
+                    draft.projects.iter().map(|p| p.name.as_str()).collect();
+                available.sort_unstable();
+                return Err(anyhow::anyhow!(
+                    "No project named '{}' in the draft. Available projects: {}",
+                    name,
+                    if available.is_empty() {
+                        "(the draft contains no projects)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                ));
+            }
+            matched.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            matched
+        }
+        None => draft.projects.iter().collect(),
+    };
+
+    for project in &selected {
         let mut checks = check_project(project, facts.as_ref(), config);
 
         // related_dangling: a related name is not a project in the draft.
@@ -583,7 +642,38 @@ pub fn run_review(
             }
         }
 
-        let ai_result = if !no_ai {
+        let ai_result = if dry_run {
+            // Dry run: print the exact redacted reviewer request body, then send
+            // nothing and write nothing. The request is built with the same
+            // function the real call uses, so what the owner sees byte for byte
+            // is what the reviewer would receive; the API key lives in the
+            // client configuration and is never part of this body.
+            let claims_text: Vec<String> = project.claims.iter().map(|c| c.text.clone()).collect();
+            let evidence_texts: Vec<String> = if let Some(facts) = &facts {
+                project
+                    .claims
+                    .iter()
+                    .flat_map(|c| &c.evidence)
+                    .filter_map(|ev_id| resolve_evidence_text(ev_id, project, facts))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let request = build_reviewer_request(
+                &project.overview,
+                &claims_text,
+                &evidence_texts,
+                &checks,
+                config,
+            );
+            println!("=== Dry run: reviewer request for {} ===", project.name);
+            for message in &request.messages {
+                println!("--- {} ---", message.role);
+                println!("{}", message.content);
+            }
+            println!("=== End of request for {} ===", project.name);
+            None
+        } else if !no_ai {
             // Same-model rule: refuse when review model == AI model (unless --allow-same-model)
             let ai_model = &full_config.ai.model;
             let review_model = &config.model;
@@ -676,6 +766,12 @@ pub fn run_review(
 
         let text_hash = compute_text_hash(&project.overview);
 
+        if let Some(ai) = &ai_result
+            && ai.failed
+        {
+            reviewer_failed = true;
+        }
+
         project_reports.push(ProjectReport {
             repo_id: project.repo_id.clone(),
             name: project.name.clone(),
@@ -688,23 +784,172 @@ pub fn run_review(
         });
     }
 
+    // A dry run printed the request bodies already. Writing a report now would
+    // turn a "show me what you would send" into a run that changes state, so it
+    // stops here and reports success: no API call was attempted, so nothing
+    // failed.
+    if dry_run {
+        println!("Dry run complete: no request sent, no report written.");
+        return Ok(RunReviewOutcome::Ok);
+    }
+
     let report = ReviewReport {
         schema_version: 1,
         generated_at: Utc::now(),
         project_reports,
     };
 
-    // Write report
+    // Write report (JSON for the machine, Markdown for the owner).
     let report_json =
         serde_json::to_string_pretty(&report).context("Failed to serialize report")?;
     std::fs::write("data/review.report.json", report_json)
         .context("Failed to write review report")?;
 
-    if dry_run {
-        println!("Dry run: would have written review report");
+    let report_md = render_report_md(&report);
+    std::fs::write("data/review.report.md", report_md).context("Failed to write review report")?;
+
+    if reviewer_failed {
+        Ok(RunReviewOutcome::ReviewerFailed)
+    } else {
+        Ok(RunReviewOutcome::Ok)
+    }
+}
+
+/// Render a review report as Markdown for the owner.
+///
+/// Hand-rolled, not a Markdown library: the layout is fixed (a summary table,
+/// then one section per project with its flags and AI verdicts), so string
+/// building is shorter and has no dependency to justify.
+pub fn render_report_md(report: &ReviewReport) -> String {
+    let mut out = String::new();
+
+    out.push_str("# Review report\n\n");
+    out.push_str(&format!(
+        "Generated at {} · {} project(s) reviewed\n\n",
+        report.generated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        report.project_reports.len()
+    ));
+
+    // Summary table: one row per project, counts only, so the owner can scan for
+    // the projects that need attention before reading the detail.
+    out.push_str("| Project | Errors | Warnings | AI review |\n");
+    out.push_str("| --- | --- | --- | --- |\n");
+    for project in &report.project_reports {
+        let (errors, warnings) = count_checks(&project.checks);
+        let ai_status = match &project.ai_result {
+            None => "not run".to_string(),
+            Some(ai) if ai.failed => format!(
+                "failed{}",
+                ai.failure_reason
+                    .as_ref()
+                    .map(|r| format!(" ({})", r))
+                    .unwrap_or_default()
+            ),
+            Some(ai) => ai.overall.clone(),
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            md_cell(&project.name),
+            errors,
+            warnings,
+            md_cell(&ai_status)
+        ));
+    }
+    out.push('\n');
+
+    for project in &report.project_reports {
+        out.push_str(&format!("## {}\n\n", project.name));
+        out.push_str(&format!("- Text hash: `{}`\n", project.text_hash));
+        out.push_str(&format!("- Review model: `{}`\n", project.review_model));
+        out.push_str(&format!(
+            "- Reviewed at: {}\n",
+            project.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
+        ));
+
+        if project.checks.is_empty() {
+            out.push_str("\nNo issues found by the code checks.\n");
+        } else {
+            out.push_str("\n| Code | Severity | Message |\n");
+            out.push_str("| --- | --- | --- |\n");
+            for check in &project.checks {
+                out.push_str(&format!(
+                    "| {} | {:?} | {} |\n",
+                    md_cell(&check.code),
+                    check.severity,
+                    md_cell(&check.message)
+                ));
+            }
+        }
+
+        match &project.ai_result {
+            None => out.push_str("\nAI review was not run (`--no-ai`).\n"),
+            Some(ai) if ai.failed => out.push_str(&format!(
+                "\nAI review failed: {}\n",
+                ai.failure_reason.as_deref().unwrap_or("unknown reason")
+            )),
+            Some(ai) => {
+                out.push_str(&format!("\nAI review overall: {}\n\n", ai.overall));
+                if ai.claims.is_empty() {
+                    out.push_str("No claim verdicts.\n");
+                } else {
+                    out.push_str("| Claim | Verdict | Reason |\n");
+                    out.push_str("| --- | --- | --- |\n");
+                    for verdict in &ai.claims {
+                        out.push_str(&format!(
+                            "| {} | {:?} | {} |\n",
+                            verdict.index,
+                            verdict.verdict,
+                            md_cell(&verdict.reason)
+                        ));
+                    }
+                }
+                out.push('\n');
+                for flag in &ai.jargon {
+                    out.push_str(&format!(
+                        "- Jargon: {} → {}\n",
+                        md_cell(&flag.phrase),
+                        md_cell(&flag.plain)
+                    ));
+                }
+                for flag in &ai.private {
+                    out.push_str(&format!(
+                        "- Private-looking: {} ({})\n",
+                        md_cell(&flag.phrase),
+                        md_cell(&flag.why)
+                    ));
+                }
+                if let Some(suggestion) = &ai.suggested_overview {
+                    out.push_str(&format!("\nSuggested overview: {}\n", suggestion));
+                }
+            }
+        }
+
+        out.push('\n');
     }
 
-    Ok(())
+    out
+}
+
+/// Count error- and warning-severity checks in one list.
+fn count_checks(checks: &[ReviewCheck]) -> (usize, usize) {
+    let errors = checks
+        .iter()
+        .filter(|c| c.severity == Severity::Error)
+        .count();
+    let warnings = checks
+        .iter()
+        .filter(|c| c.severity == Severity::Warning)
+        .count();
+    (errors, warnings)
+}
+
+/// Make a string safe to put inside a Markdown table cell.
+///
+/// Pipes would split the cell and newlines would end the row, so both are
+/// escaped. Nothing else needs it: the flags come from this program's own
+/// messages, not from untrusted input.
+fn md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
 }
 
 /// Run code checks on narrative.
@@ -742,4 +987,184 @@ pub fn check_narrative(
     }
 
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Claim, ClaimVerdict, ProjectStatus, RecentActivity, Verdict};
+
+    fn project(repo_id: &str, name: &str, overview: &str) -> ProjectOverview {
+        ProjectOverview {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            status: ProjectStatus::Dormant,
+            overview: overview.to_string(),
+            claims: vec![Claim {
+                text: "Renames files in a folder".to_string(),
+                evidence: Vec::new(),
+            }],
+            related: Vec::new(),
+            claims_dropped: 0,
+            failure: None,
+        }
+    }
+
+    fn draft(projects: Vec<ProjectOverview>) -> Draft {
+        Draft {
+            schema_version: 1,
+            enriched_at: chrono::Utc::now(),
+            model: "writer-model".to_string(),
+            prompt_version: "1.0".to_string(),
+            projects,
+            recent_activity: RecentActivity {
+                summary: String::new(),
+                claims: Vec::new(),
+                failure: None,
+            },
+        }
+    }
+
+    /// Serialises tests that change the process-wide working directory.
+    ///
+    /// RUST NOTE: cargo runs tests in threads inside one process, and
+    /// `set_current_dir` mutates the whole process, not just this thread. Two
+    /// such tests running at once would race on the CWD and read each other's
+    /// `data/` directory. A static mutex makes them run one at a time, which is
+    /// the same guarantee `cargo test -- --test-threads=1` would give, without
+    /// forcing the rest of the suite serial.
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `run_review` from a temp directory holding a draft, restoring the
+    /// original working directory afterwards.
+    ///
+    /// `run_review` writes to `data/` relative paths, so the only way to keep
+    /// the real workspace clean is to switch directories for the call. The lock
+    /// above makes that switch safe.
+    fn in_temp_dir(
+        draft: &Draft,
+        call: impl FnOnce() -> anyhow::Result<RunReviewOutcome>,
+    ) -> anyhow::Result<RunReviewOutcome> {
+        // Poisoning only happens if another CWD test panicked; the CWD is still
+        // restored here, so recovering is the useful behaviour.
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let original = std::env::current_dir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let draft_path = dir.path().join("data/enriched.draft.json");
+        std::fs::write(&draft_path, serde_json::to_string(draft).unwrap()).unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = call();
+        // Restore even when the call failed, or the rest of the suite would run
+        // against a directory that has just been deleted.
+        let restore = std::env::set_current_dir(&original);
+        if let Err(e) = restore {
+            eprintln!(
+                "warning: could not restore the working directory to {}: {}",
+                original.display(),
+                e
+            );
+        }
+        result
+    }
+
+    #[test]
+    fn project_filter_matches_case_insensitively() {
+        let draft = draft(vec![
+            project("r1", "Alpha", "Renames files in a folder."),
+            project("r2", "Beta", "Watches a folder for changes."),
+        ]);
+        let config = crate::config::Config::default();
+
+        let outcome = in_temp_dir(&draft, || {
+            run_review(&config, true, false, false, false, Some("aLpHa"))
+        })
+        .unwrap();
+        assert_eq!(outcome, RunReviewOutcome::Ok);
+
+        // The run wrote into its own temp directory: the workspace must be
+        // untouched, so the filtered-out project name is nowhere on disk here.
+        let written = std::fs::read_to_string("data/review.report.json");
+        assert!(written.is_err() || !written.unwrap().contains("Beta"));
+    }
+
+    #[test]
+    fn project_filter_with_no_match_lists_available_names() {
+        let draft = draft(vec![
+            project("r1", "Alpha", "Renames files in a folder."),
+            project("r2", "Beta", "Watches a folder for changes."),
+        ]);
+        let config = crate::config::Config::default();
+
+        let error = in_temp_dir(&draft, || {
+            run_review(&config, true, false, false, false, Some("Gamma"))
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("Gamma"), "error names the filter: {}", error);
+        assert!(error.contains("Alpha"), "error lists Alpha: {}", error);
+        assert!(error.contains("Beta"), "error lists Beta: {}", error);
+    }
+
+    #[test]
+    fn render_report_md_includes_each_project_name() {
+        let mut report = ReviewReport {
+            schema_version: 1,
+            generated_at: chrono::Utc::now(),
+            project_reports: Vec::new(),
+        };
+        report.project_reports.push(ProjectReport {
+            repo_id: "r1".to_string(),
+            name: "Alpha".to_string(),
+            checks: vec![ReviewCheck {
+                code: "too_long".to_string(),
+                severity: Severity::Error,
+                message: "Overview exceeds 700 characters (actual: 800)".to_string(),
+            }],
+            ai_result: Some(AiReviewResult {
+                claims: vec![ClaimVerdict {
+                    index: 0,
+                    verdict: Verdict::Supported,
+                    reason: "The commit subject confirms it".to_string(),
+                }],
+                jargon: Vec::new(),
+                private: Vec::new(),
+                suggested_overview: None,
+                overall: "ok".to_string(),
+                failed: false,
+                failure_reason: None,
+            }),
+            text_hash: "abc123".to_string(),
+            review_model: "review-model".to_string(),
+            prompt_version: "1.0".to_string(),
+            timestamp: chrono::Utc::now(),
+        });
+        report.project_reports.push(ProjectReport {
+            repo_id: "r2".to_string(),
+            name: "Beta".to_string(),
+            checks: Vec::new(),
+            ai_result: None,
+            text_hash: "def456".to_string(),
+            review_model: "review-model".to_string(),
+            prompt_version: "1.0".to_string(),
+            timestamp: chrono::Utc::now(),
+        });
+
+        let markdown = render_report_md(&report);
+
+        assert!(!markdown.is_empty());
+        assert!(markdown.contains("# Review report"));
+        assert!(markdown.contains("Alpha"), "markdown names Alpha");
+        assert!(markdown.contains("Beta"), "markdown names Beta");
+        assert!(
+            markdown.contains("too_long"),
+            "markdown lists the flag code"
+        );
+        assert!(
+            markdown.contains("| 1 | 0 |"),
+            "summary row counts errors/warnings"
+        );
+        assert!(markdown.contains("not run"), "no-AI project is marked");
+    }
 }
