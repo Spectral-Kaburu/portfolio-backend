@@ -64,7 +64,6 @@ fn get_patterns() -> Vec<Regex> {
 
 /// Redact sensitive patterns from text.
 /// Returns the cleaned text and count of redactions.
-#[allow(dead_code)]
 pub fn redact(text: &str) -> Redacted {
     let patterns = get_patterns();
     let mut redacted = text.to_string();

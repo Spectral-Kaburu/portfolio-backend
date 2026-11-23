@@ -59,7 +59,6 @@ enum Commands {
         validate: bool,
     },
     /// List available AI models and probe the chosen one
-    /// --role enrich: [NOT IMPLEMENTED]
     AiModels {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
@@ -68,7 +67,7 @@ enum Commands {
         #[arg(long, default_value = "enrich")]
         role: String,
     },
-    /// Select projects for AI enrichment [NOT IMPLEMENTED]
+    /// Select projects for AI enrichment
     AiSelect {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
@@ -77,7 +76,7 @@ enum Commands {
         #[arg(short, long, default_value = "data/facts.json")]
         facts: PathBuf,
     },
-    /// Enrich projects with AI-generated prose [NOT IMPLEMENTED]
+    /// Enrich projects with AI-generated prose
     Enrich {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
@@ -236,16 +235,50 @@ fn main() -> Result<()> {
                 println!("Unknown role: {}. Use 'enrich' or 'review'", role);
             }
         }
-        Commands::AiSelect { config, facts: _ } => {
+        Commands::AiSelect { config, facts, .. } => {
             let _config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            println!("ai select command not yet implemented");
+
+            let overrides_path = std::path::Path::new("overrides.toml");
+            let facts_content = std::fs::read_to_string(&facts).with_context(|| {
+                format!(
+                    "Failed to read facts from {} (run `scan` first)",
+                    facts.display()
+                )
+            })?;
+            let facts_data = facts::Facts::from_json(&facts_content)
+                .with_context(|| format!("Failed to parse facts from {}", facts.display()))?;
+
+            let previous = pickers::load_selection(overrides_path)
+                .context("Failed to read existing selection from overrides.toml")?;
+
+            let selection = pickers::pick_projects(&facts_data, &previous.selected)
+                .context("Project selection failed")?;
+
+            pickers::save_selection(&selection, overrides_path)
+                .context("Failed to save selection to overrides.toml")?;
+
+            if selection.selected.is_empty() {
+                println!(
+                    "Saved: no projects selected for AI enrichment in {}",
+                    overrides_path.display()
+                );
+            } else {
+                println!(
+                    "Saved {} project(s) for AI enrichment to {}:",
+                    selection.selected.len(),
+                    overrides_path.display()
+                );
+                for repo_id in &selection.selected {
+                    println!("  - {}", repo_id);
+                }
+            }
         }
         Commands::Enrich {
             config,
             facts: _,
             dry_run,
-            force: _,
+            force,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
@@ -253,7 +286,7 @@ fn main() -> Result<()> {
                 enrich::dry_run(std::path::Path::new("data/facts.json"), &config)
                     .context("Dry run failed")?;
             } else {
-                enrich::enrich(std::path::Path::new("data/facts.json"), &config)
+                enrich::enrich(std::path::Path::new("data/facts.json"), &config, force)
                     .context("Enrichment failed")?;
             }
         }
@@ -265,12 +298,13 @@ fn main() -> Result<()> {
             project: _,
             no_ai,
             dry_run,
-            force: _,
-            allow_same_model: _,
+            force,
+            allow_same_model,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            review_checks::run_review(&config, no_ai, dry_run).context("Review run failed")?;
+            review_checks::run_review(&config, no_ai, dry_run, force, allow_same_model)
+                .context("Review run failed")?;
         }
         Commands::Review { config, report: _ } => {
             let _config = config::Config::load(&config)

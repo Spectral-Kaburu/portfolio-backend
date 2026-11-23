@@ -209,6 +209,96 @@ fn evidence_resolves(ev_id: &str, overview: &ProjectOverview, facts: &Facts) -> 
         _ => false,
     }
 }
+/// Resolve an evidence reference to its actual text from facts.
+///
+/// Returns the resolved text (truncated like M2 digest) or None if the ref doesn't resolve.
+fn resolve_evidence_text(ev_id: &str, overview: &ProjectOverview, facts: &Facts) -> Option<String> {
+    let project = facts
+        .projects
+        .iter()
+        .find(|p| p.repo_id == overview.repo_id)?;
+
+    let Some((kind, value)) = ev_id.split_once(':') else {
+        // Bare kind
+        return match ev_id {
+            "readme" => project
+                .readme_excerpt
+                .clone()
+                .map(|r| truncate_for_review(&r)),
+            "stats" => {
+                if project.languages.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "Languages: {}",
+                        project
+                            .languages
+                            .iter()
+                            .map(|l| format!("{} ({:.1}%)", l.name, l.share))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
+            }
+            _ => None,
+        };
+    };
+
+    match kind {
+        "commit" => project
+            .recent_commits
+            .iter()
+            .find(|c| c.hash.starts_with(value))
+            .map(|c| {
+                truncate_for_review(&format!(
+                    "Commit {}: {}",
+                    &c.hash[..c.hash.len().min(12)],
+                    c.subject
+                ))
+            }),
+        "readme" => project
+            .readme_excerpt
+            .clone()
+            .map(|r| truncate_for_review(&r)),
+        "manifest" => project
+            .manifests
+            .iter()
+            .find(|m| m.kind == value)
+            .map(|m| format!("Manifest: {} ({})", m.kind, m.file)),
+        "stats" => {
+            if project.languages.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Languages: {}",
+                    project
+                        .languages
+                        .iter()
+                        .map(|l| format!("{} ({:.1}%)", l.name, l.share))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+        }
+        "head" => Some(project.head.clone()),
+        "lang" | "langs" | "language" => project
+            .languages
+            .iter()
+            .find(|l| l.name == value)
+            .map(|l| format!("{}: {:.1}%", l.name, l.share)),
+        _ => None,
+    }
+}
+
+/// Truncate text for reviewer (similar to M2 digest truncation).
+fn truncate_for_review(text: &str) -> String {
+    const MAX_EVIDENCE_CHARS: usize = 500;
+    if text.len() > MAX_EVIDENCE_CHARS {
+        format!("{}...", &text[..MAX_EVIDENCE_CHARS])
+    } else {
+        text.to_string()
+    }
+}
 
 /// True when the hex match at `at` in `text` belongs to an evidence reference.
 ///
@@ -447,6 +537,8 @@ pub fn run_review(
     full_config: &crate::config::Config,
     no_ai: bool,
     dry_run: bool,
+    force: bool,
+    allow_same_model: bool,
 ) -> anyhow::Result<()> {
     let config = &full_config.review;
     let draft_path = std::path::Path::new("data/enriched.draft.json");
@@ -492,50 +584,90 @@ pub fn run_review(
         }
 
         let ai_result = if !no_ai {
-            // Call AI reviewer
-            let claims_text: Vec<String> = project.claims.iter().map(|c| c.text.clone()).collect();
-            let evidence_texts: Vec<String> = project
-                .claims
-                .iter()
-                .flat_map(|c| &c.evidence)
-                .cloned()
-                .collect();
+            // Same-model rule: refuse when review model == AI model (unless --allow-same-model)
+            let ai_model = &full_config.ai.model;
+            let review_model = &config.model;
+            if !allow_same_model && ai_model == review_model {
+                eprintln!(
+                    "ERROR: Review model '{}' is identical to AI model '{}'. Use --allow-same-model to override.",
+                    review_model, ai_model
+                );
+                Some(AiReviewResult {
+                    claims: Vec::new(),
+                    jargon: Vec::new(),
+                    private: Vec::new(),
+                    suggested_overview: None,
+                    overall: "needs_attention".to_string(),
+                    failed: true,
+                    failure_reason: Some("Same model used for writer and reviewer".to_string()),
+                })
+            } else {
+                // Warn on shared provider prefix
+                let ai_provider = ai_model.split('/').next().unwrap_or("");
+                let review_provider = review_model.split('/').next().unwrap_or("");
+                if !ai_provider.is_empty() && ai_provider == review_provider {
+                    eprintln!(
+                        "WARNING: Review model '{}' and AI model '{}' share provider prefix '{}'. They may have similar blind spots.",
+                        review_model, ai_model, ai_provider
+                    );
+                }
 
-            // Build cache key
-            let cache_input = format!(
-                "{}{}{}{}",
-                project.overview,
-                claims_text.join(""),
-                evidence_texts.join(""),
-                config.model
-            );
-            let cache_key = format!("{:x}", md5::compute(cache_input));
+                // Call AI reviewer
+                let claims_text: Vec<String> =
+                    project.claims.iter().map(|c| c.text.clone()).collect();
 
-            // Create client
-            let ai_config = config.to_ai_config(&full_config.ai);
-            let client = HttpChatClient::new(&ai_config).context("Failed to create AI client")?;
+                // Resolve evidence refs to actual texts from facts
+                let evidence_texts: Vec<String> = if let Some(facts) = &facts {
+                    project
+                        .claims
+                        .iter()
+                        .flat_map(|c| &c.evidence)
+                        .filter_map(|ev_id| resolve_evidence_text(ev_id, project, facts))
+                        .collect()
+                } else {
+                    // No facts available - evidence refs will be unresolved
+                    Vec::new()
+                };
 
-            let request = build_reviewer_request(
-                &project.overview,
-                &claims_text,
-                &evidence_texts,
-                &checks,
-                config,
-            );
+                // Build cache key
+                let cache_key = crate::cache::Cache::make_key(
+                    &format!(
+                        "{}{}{}",
+                        project.overview,
+                        claims_text.join(""),
+                        evidence_texts.join("")
+                    ),
+                    "1.0",
+                    &config.model,
+                );
 
-            match call_reviewer(&client, &request, &cache_key, &ai_config, false) {
-                Ok(result) => Some(result),
-                Err(e) => {
-                    eprintln!("AI review failed for {}: {}", project.name, e);
-                    Some(AiReviewResult {
-                        claims: Vec::new(),
-                        jargon: Vec::new(),
-                        private: Vec::new(),
-                        suggested_overview: None,
-                        overall: "needs_attention".to_string(),
-                        failed: true,
-                        failure_reason: Some(e.to_string()),
-                    })
+                // Create client
+                let ai_config = config.to_ai_config(&full_config.ai);
+                let client =
+                    HttpChatClient::new(&ai_config).context("Failed to create AI client")?;
+
+                let request = build_reviewer_request(
+                    &project.overview,
+                    &claims_text,
+                    &evidence_texts,
+                    &checks,
+                    config,
+                );
+
+                match call_reviewer(&client, &request, &cache_key, &ai_config, force) {
+                    Ok(result) => Some(result),
+                    Err(e) => {
+                        eprintln!("AI review failed for {}: {}", project.name, e);
+                        Some(AiReviewResult {
+                            claims: Vec::new(),
+                            jargon: Vec::new(),
+                            private: Vec::new(),
+                            suggested_overview: None,
+                            overall: "needs_attention".to_string(),
+                            failed: true,
+                            failure_reason: Some(e.to_string()),
+                        })
+                    }
                 }
             }
         } else {

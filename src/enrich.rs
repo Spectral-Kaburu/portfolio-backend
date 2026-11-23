@@ -44,11 +44,13 @@ pub struct EnrichmentResult {
 pub fn enrich(
     facts_path: &std::path::Path,
     config: &crate::config::Config,
+    force: bool,
 ) -> anyhow::Result<EnrichmentResult> {
-    let ai_config = &config.ai;
     let active_days = config.active_days as i64;
+    let ai_config = &config.ai;
 
     let facts_content = std::fs::read_to_string(facts_path).context("Failed to read facts")?;
+
     let facts = Facts::from_json(&facts_content)?;
 
     let client = HttpChatClient::new(ai_config).context("Failed to create AI client")?;
@@ -92,11 +94,12 @@ pub fn enrich(
         let request = build_enrichment_request(&project_digest, evidence_map, ai_config);
 
         // Call AI with caching
-        let cache_key = format!(
-            "{:x}",
-            md5::compute(serde_json::to_string(&project_digest).unwrap_or_default())
+        let cache_key = crate::cache::Cache::make_key(
+            &serde_json::to_string(&project_digest).unwrap_or_default(),
+            "1.0",
+            &ai_config.model,
         );
-        let response = call_enrichment(&client, &request, &cache_key, ai_config, false)?;
+        let response = call_enrichment(&client, &request, &cache_key, ai_config, force)?;
 
         // Validate response
         let enrichment = validate_enrichment_response(&response)?;
@@ -175,8 +178,24 @@ pub fn dry_run(facts_path: &std::path::Path, config: &crate::config::Config) -> 
         );
     }
 
-    println!("\nDigest preview (first 2000 chars):");
-    println!("{}", &digest[..digest.len().min(2000)]);
+    println!("\nDigest preview (first 2000 chars, redacted):");
+    let preview = &digest[..digest.len().min(2000)];
+    println!("{}", crate::redact::redact(preview).text);
+
+    // Print the exact redacted request body of the first opted-out-free project
+    // so `--dry-run` shows what would actually be sent.
+    let ai_config_ref = ai_config;
+    let first_project = facts.projects.first();
+    if let Some(project) = first_project {
+        let project_digest = build_project_digest(project, active_days);
+        let evidence_map = build_evidence_map(project);
+        let request = build_enrichment_request(&project_digest, evidence_map, ai_config_ref);
+        println!("\n=== Enrichment request (redacted, nothing is sent) ===");
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&request).unwrap_or_default()
+        );
+    }
 
     Ok(())
 }
@@ -247,14 +266,32 @@ fn build_enrichment_user_content(
     project_digest: &ProjectDigest,
     evidence_map: EvidenceMap,
 ) -> String {
+    let mut redaction_count = 0usize;
+
+    // RUST NOTE: the digest is serialized to JSON first, then redacted, so
+    // only the cleaned text ever reaches the request body.
+    let mut digest_json = serde_json::to_string_pretty(project_digest).unwrap_or_default();
+    let redacted = crate::redact::redact(&digest_json);
+    digest_json = redacted.text;
+    redaction_count += redacted.count;
+
     let mut parts = vec![
         "PROJECT DIGEST:".to_string(),
-        serde_json::to_string_pretty(project_digest).unwrap_or_default(),
+        digest_json,
         "".to_string(),
         "EVIDENCE MAP:".to_string(),
     ];
     for (k, v) in &evidence_map {
-        parts.push(format!("{}: {}", k, v));
+        let value = crate::redact::redact(v);
+        redaction_count += value.count;
+        parts.push(format!("{}: {}", k, value.text));
+    }
+
+    if redaction_count > 0 {
+        eprintln!(
+            "Redacted {} sensitive pattern(s) from enrichment request content",
+            redaction_count
+        );
     }
 
     parts.join("\n")
@@ -293,7 +330,7 @@ fn call_enrichment(
             output: serde_json::to_string(&response).context("Failed to serialize cache entry")?,
             hit: false,
         };
-        cache.set(cache_key.to_string(), entry);
+        let _ = cache.set(cache_key.to_string(), entry);
     }
 
     Ok(response)
@@ -323,10 +360,11 @@ fn validate_enrichment_response(response: &ChatResponse) -> Result<EnrichmentRes
         enrichment.failure = Some("No claims generated".to_string());
     }
 
-    // Ensure each claim has evidence
-    for claim in &mut enrichment.claims {
+    // Validate evidence: each claim must have at least one evidence ref
+    for claim in &enrichment.claims {
         if claim.evidence.is_empty() {
-            claim.evidence = vec!["E1".to_string()]; // fallback
+            enrichment.failure = Some("Claim missing evidence".to_string());
+            break;
         }
     }
 

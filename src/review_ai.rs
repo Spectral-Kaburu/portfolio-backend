@@ -99,30 +99,50 @@ fn build_user_content(
     evidence_texts: &[String],
     code_flags: &[ReviewCheck],
 ) -> String {
+    let mut redaction_count = 0usize;
+
+    // RUST NOTE: every piece of user content passes through `redact` before
+    // it is joined, so a leak in any one field never reaches the model.
+    let overview = crate::redact::redact(project_overview);
+    redaction_count += overview.count;
+
     let mut parts = vec![
         "OVERVIEW:".to_string(),
-        project_overview.to_string(),
+        overview.text,
         "".to_string(),
         "CLAIMS:".to_string(),
     ];
     for (i, claim) in claims.iter().enumerate() {
-        parts.push(format!("{}: {}", i, claim));
+        let claim_text = crate::redact::redact(claim);
+        redaction_count += claim_text.count;
+        parts.push(format!("{}: {}", i, claim_text.text));
     }
     parts.push("".to_string());
     parts.push("EVIDENCE:".to_string());
     for (i, evidence) in evidence_texts.iter().enumerate() {
-        parts.push(format!("E{}: {}", i + 1, evidence));
+        let evidence_text = crate::redact::redact(evidence);
+        redaction_count += evidence_text.count;
+        parts.push(format!("E{}: {}", i + 1, evidence_text.text));
     }
     parts.push("".to_string());
 
     if !code_flags.is_empty() {
         parts.push("CODE_FLAGS:".to_string());
         for flag in code_flags {
+            let message = crate::redact::redact(&flag.message);
+            redaction_count += message.count;
             parts.push(format!(
                 "- {} ({:?}) : {}",
-                flag.code, flag.severity, flag.message
+                flag.code, flag.severity, message.text
             ));
         }
+    }
+
+    if redaction_count > 0 {
+        eprintln!(
+            "Redacted {} sensitive pattern(s) from reviewer request content",
+            redaction_count
+        );
     }
 
     parts.join("\n")
@@ -172,7 +192,7 @@ pub fn call_reviewer(
             output: serde_json::to_string(&result).context("Failed to serialize cache entry")?,
             hit: false,
         };
-        cache.set(cache_key.to_string(), entry);
+        let _ = cache.set(cache_key.to_string(), entry);
     }
 
     Ok(result)
