@@ -113,3 +113,40 @@ let hash = hasher.finalize(); // Always same 32 bytes, same order, everywhere
 ```
 
 Unlike `std::collections::hash_map::DefaultHasher` (randomized per process for DoS protection), cryptographic hashes are stable. Same input → same output forever, across architectures, OSes, Rust versions. Perfect for cache keys.
+---
+
+## Fact 12: `Option` Implements `Ord` With `None` *Less Than* `Some`
+
+```rust
+assert!(None < Some(0));
+assert!(None < Some(-100));  // even a negative Some!
+```
+
+The M3 export needs the opposite: "no order preference" must sort LAST. So
+`overrides...get(order).and_then(|o| o.order).unwrap_or(i32::MAX)` turns "absent"
+into the largest possible value. `unwrap_or_default()` would give `0` — a
+perfectly ordinary order that silently floats to the top of the portfolio.
+`None` is not a zero; when you need "missing means last", say so with a
+sentinel.
+
+## Fact 13: `then_with` Is Lazier Than `then`
+
+```rust
+a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name))
+//                ^^^^^^^^^
+```
+
+`Comparator::then` takes a `Comparator` and evaluates it eagerly; `then_with`
+takes a closure and only calls it when the first comparison was `Equal`. With
+`then`, both comparisons run for every pair — including pairs already decided
+by order. For a sort of N items that is log₂N × the wasted name comparisons.
+Both compile; `then_with` is the one that says what you meant.
+
+## Fact 14: `regex` Has No Catastrophic Backtracking
+
+`regex` uses finite automata (Thompson NFA simulation) rather than backtracking.
+That is why M3 can compile its lint patterns once in `lazy_static` and run them
+over AI-generated prose without a timeout: a PCRE-style engine can take
+exponential time on a crafted input, `regex` cannot. The cost is that lookarounds
+and backreferences are unavailable — which is why the word-boundary check in
+`is_evidence_ref` walks the bytes backwards by hand instead of using `(?<=commit:)`.

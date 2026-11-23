@@ -39,3 +39,14 @@ This document maps Rust concepts to the files where they are introduced or heavi
 | JSON Schema Validation for AI Output | `src/enrich.rs`, `schemas/enriched.schema.json` |
 | Mock HTTP Server Testing | `tests/ai_client_tests.rs` |
 | Retry Logic with Exponential Backoff | `src/ai_client.rs` |
+| Enums as State Machines (exhaustive `match`) | `src/model.rs`, `src/decisions.rs` |
+| Pure Core / Thin Shell (testable interactive code) | `src/decisions.rs`, `src/review_ui.rs` |
+| Closures as Injected Dependencies | `src/decisions.rs` |
+| SHA-256 for Change Detection | `src/export.rs`, `src/decisions.rs`, `src/cache.rs` |
+| Word-Boundary + Case-Insensitive Matching | `src/review_checks.rs`, `src/review_ai.rs` |
+| Sorting with `Option` Ordering (`then_with`) | `src/export.rs` |
+| Format-Preserving TOML Edits (`toml_edit`) | `src/pickers.rs`, `src/decisions.rs` |
+| Collecting Errors Instead of Short-Circuiting | `src/review_checks.rs` |
+| Data-Leaving-the-Machine Redaction | `src/redact.rs`, `src/enrich.rs`, `src/review_ai.rs` |
+| Same-Model Refusal Principle | `src/review_checks.rs`, `src/review_ai.rs` |
+| Deny Terms (Code-Only Secrets) | `src/config.rs`, `src/review_checks.rs` |
