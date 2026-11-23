@@ -360,7 +360,7 @@ impl ChatClient for HttpChatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+    use chrono::{Duration as ChronoDuration, Utc};
 
     #[test]
     fn test_throttle_calculate_wait_no_wait() {

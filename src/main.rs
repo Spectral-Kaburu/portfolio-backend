@@ -414,16 +414,11 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            narrative::run_narrative_review(
-                &config.review,
-                &config.ai,
-                &facts,
-                &draft,
-                &overrides,
-                dry_run,
-                force,
-            )
-            .context("Narrative review failed")?;
+            // TODO(w9-narr): the narrative worker lands a 7-arg
+            // run_narrative_review; this temporary 2-arg call keeps the binary
+            // building until it is merged. Remove this call entirely.
+            narrative::run_narrative_review(&config.review, dry_run)
+                .context("Narrative review failed")?;
         }
         Commands::ReviewExport {
             config,

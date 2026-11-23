@@ -196,45 +196,9 @@ fn set_ai(entry: &mut toml_edit::Item, ai: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::{Facts, Manifest, Project, RecentCommit};
-    use chrono::{TimeZone, Utc};
+    use crate::facts::Facts;
+    use chrono::Utc;
     use std::fs;
-
-    fn project(repo_id: &str, name: &str) -> Project {
-        Project {
-            repo_id: repo_id.to_string(),
-            name: name.to_string(),
-            remote_url: None,
-            head: "abc123".to_string(),
-            commit_count: 3,
-            first_commit_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
-            last_commit_at: Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap(),
-            languages: Vec::new(),
-            manifests: vec![Manifest {
-                file: "Cargo.toml".to_string(),
-                kind: "cargo".to_string(),
-            }],
-            readme_excerpt: None,
-            recent_commits: vec![RecentCommit {
-                hash: "abc123".to_string(),
-                at: Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap(),
-                subject: "init".to_string(),
-                files_changed: 1,
-                insertions: 1,
-                deletions: 0,
-            }],
-            new_commits_since_last_scan: 0,
-            id_source: None,
-        }
-    }
-
-    fn facts() -> Facts {
-        Facts::new(vec![
-            project("alpha", "Alpha"),
-            project("beta", "Beta"),
-            project("gamma", "Gamma"),
-        ])
-    }
 
     /// A unique throwaway directory per test process.
     fn temp_dir() -> std::path::PathBuf {

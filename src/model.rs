@@ -187,6 +187,10 @@ pub struct PrivateFlag {
 }
 
 /// AI review result for a project.
+///
+/// `failed`, `failure_reason` and `suggestion_rejected` are ours, not the
+/// model's: the AI's JSON never contains them, so they default. Without the
+/// defaults every raw reviewer reply would fail to parse.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct AiReviewResult {
@@ -195,8 +199,16 @@ pub struct AiReviewResult {
     pub private: Vec<PrivateFlag>,
     pub suggested_overview: Option<String>,
     pub overall: String,
+    #[serde(default)]
     pub failed: bool,
+    #[serde(default)]
     pub failure_reason: Option<String>,
+    /// Set when the reviewer offered an overview that was discarded for
+    /// failing the lint, the length limit, or the no-new-facts gate. The
+    /// owner sees this in the report so a rejected suggestion is visible
+    /// rather than silently vanishing.
+    #[serde(default)]
+    pub suggestion_rejected: bool,
 }
 
 /// Per-project review report.

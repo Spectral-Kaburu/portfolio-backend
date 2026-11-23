@@ -155,6 +155,7 @@ pub fn call_reviewer(
     cache_key: &str,
     config: &AiConfig,
     force: bool,
+    review: Option<&ReviewContext<'_>>,
 ) -> Result<AiReviewResult> {
     // Try cache first (unless force)
     #[allow(clippy::collapsible_if)]
@@ -183,7 +184,7 @@ pub fn call_reviewer(
         .unwrap_or_default();
 
     // Validate and possibly repair
-    let result = validate_ai_response_with_retry(client, request, &content, config)
+    let result = validate_ai_response_with_retry(client, request, &content, config, review)
         .context("AI reviewer validation failed")?;
 
     // Cache the result
@@ -204,9 +205,23 @@ fn validate_ai_response_with_retry(
     request: &ChatRequest,
     response: &str,
     config: &AiConfig,
+    review: Option<&ReviewContext<'_>>,
 ) -> Result<AiReviewResult> {
-    // First attempt
-    match validate_ai_response(response) {
+    // First attempt. The context-bearing validator is used whenever the caller
+    // supplied the draft text, so gates run on the first reply rather than only
+    // after a repair.
+    let first = match review {
+        Some(ctx) => validate_ai_response_with_context(
+            response,
+            ctx.overview,
+            ctx.claims,
+            ctx.project_name,
+            ctx.max_overview_chars,
+        ),
+        None => validate_ai_response(response),
+    };
+
+    match first {
         Ok(result) if !result.failed => Ok(result),
         Ok(result) => {
             // Failed validation but parsed - try repair
@@ -214,12 +229,19 @@ fn validate_ai_response_with_retry(
                 client,
                 request,
                 config,
+                review,
                 &result.failure_reason.unwrap_or_default(),
             )
         }
         Err(_) => {
             // Parse failed - try repair
-            repair_and_retry(client, request, config, "Failed to parse JSON response")
+            repair_and_retry(
+                client,
+                request,
+                config,
+                review,
+                "Failed to parse JSON response",
+            )
         }
     }
 }
@@ -229,6 +251,7 @@ fn repair_and_retry(
     client: &HttpChatClient,
     original_request: &ChatRequest,
     _config: &AiConfig,
+    review: Option<&ReviewContext<'_>>,
     error_reason: &str,
 ) -> Result<AiReviewResult> {
     let mut repair_request = original_request.clone();
@@ -254,7 +277,18 @@ fn repair_and_retry(
         .map(|c| c.message.content.clone())
         .unwrap_or_default();
 
-    validate_ai_response(&content)
+    // The repaired reply goes through the same gates, with the same context:
+    // a repair must not be a way around them.
+    match review {
+        Some(ctx) => validate_ai_response_with_context(
+            &content,
+            ctx.overview,
+            ctx.claims,
+            ctx.project_name,
+            ctx.max_overview_chars,
+        ),
+        None => validate_ai_response(&content),
+    }
 }
 
 /// Validate AI response.
@@ -268,6 +302,35 @@ pub fn validate_ai_response(response: &str) -> Result<AiReviewResult> {
 
     // Validate structure
     validate_structure(&mut result)?;
+
+    Ok(result)
+}
+
+/// Validate an AI response against the draft text the reviewer was shown.
+///
+/// This is the gate-bearing entry point: with only the response, flags that
+/// invent phrases and suggestions that add facts cannot be detected, so
+/// production code calls this one with the project's own text.
+pub fn validate_ai_response_with_context(
+    response: &str,
+    overview: &str,
+    claims: &[String],
+    project_name: &str,
+    max_overview_chars: usize,
+) -> Result<AiReviewResult> {
+    let json_str = extract_json(response)?;
+    let mut result: AiReviewResult =
+        serde_json::from_str(&json_str).context("Failed to parse AI review JSON")?;
+
+    validate_structure_with(
+        &mut result,
+        Some(&ReviewContext {
+            overview,
+            claims,
+            project_name,
+            max_overview_chars,
+        }),
+    )?;
 
     Ok(result)
 }
@@ -310,47 +373,180 @@ fn extract_json(response: &str) -> Result<String> {
 }
 
 fn validate_structure(result: &mut AiReviewResult) -> Result<()> {
+    validate_structure_with(result, None)
+}
+
+/// The full gate set from the M3 spec, given the text the reviewer saw.
+///
+/// `overview`, `claims`, `project_name` and `max_overview_chars` come from the
+/// draft entry under review; they are what "appears literally in the text" and
+/// "adds no facts" are checked against. Passing `None` disables only the gates
+/// that need that context, which is what the public one-argument wrapper does.
+fn validate_structure_with(
+    result: &mut AiReviewResult,
+    context: Option<&ReviewContext<'_>>,
+) -> Result<()> {
     // Validate overall
     if result.overall != "ok" && result.overall != "needs_attention" {
         result.overall = "needs_attention".to_string();
     }
 
-    // Validate each claim verdict
+    // --- Gate 1: exactly one verdict per claim, indices in range, reason <= 160 chars.
+    if let Some(ctx) = context {
+        let claim_count = ctx.claims.len();
+        let mut seen = std::collections::HashSet::new();
+        for verdict in &result.claims {
+            if verdict.index >= claim_count {
+                anyhow::bail!(
+                    "AI returned a verdict for claim index {}, but the project has {} claim(s)",
+                    verdict.index,
+                    claim_count
+                );
+            }
+            if !seen.insert(verdict.index) {
+                anyhow::bail!(
+                    "AI returned more than one verdict for claim index {}",
+                    verdict.index
+                );
+            }
+        }
+        // Every claim needs a verdict: a missing one is a real gap, not something
+        // to fill in with a guess.
+        for i in 0..claim_count {
+            if !seen.contains(&i) {
+                anyhow::bail!("AI returned no verdict for claim index {}", i);
+            }
+        }
+    }
+
+    // --- Validate each claim verdict: reason at most 160 characters.
     for verdict in &mut result.claims {
         match verdict.verdict {
             Verdict::Supported | Verdict::Partial | Verdict::Unsupported => {}
         }
-        if verdict.reason.len() > 160 {
-            verdict.reason.truncate(160);
+        // RUST NOTE: truncate() on a String works on BYTES, so a cut inside a
+        // multi-byte character would panic. Char-boundary truncation cannot.
+        if verdict.reason.chars().count() > 160 {
+            let cut = verdict
+                .reason
+                .char_indices()
+                .nth(160)
+                .map(|(i, _)| i)
+                .unwrap_or(verdict.reason.len());
+            verdict.reason.truncate(cut);
+            verdict.reason.push_str("...");
         }
     }
 
-    // Validate jargon phrases
+    // --- Gate 2: a jargon or private phrase must literally appear in the text.
+    // A phrase the model invented cannot be flagged; dropping it is what stops
+    // invented flags from reaching the owner.
+    if let Some(ctx) = context {
+        result
+            .jargon
+            .retain(|flag| phrase_appears(&flag.phrase, ctx));
+        result
+            .private
+            .retain(|flag| phrase_appears(&flag.phrase, ctx));
+    }
+
+    // --- Gate 4: `overall` is needs_attention if any claim is unsupported or
+    // any private phrase was flagged, whatever the model said.
+    let has_private_flag = !result.private.is_empty();
+    let has_unsupported = result
+        .claims
+        .iter()
+        .any(|v| v.verdict == Verdict::Unsupported);
+    if has_private_flag || has_unsupported {
+        result.overall = "needs_attention".to_string();
+    }
+
+    // --- Validate jargon phrases
     for flag in &mut result.jargon {
         if flag.plain.is_empty() {
             flag.plain = "technical term".to_string();
         }
     }
 
-    // Validate private phrases
+    // --- Validate private phrases
     for flag in &mut result.private {
         if flag.why.is_empty() {
             flag.why = "Potentially private".to_string();
         }
     }
 
-    // Validate suggested_overview
-    if let Some(ref suggestion) = result.suggested_overview
-        && suggestion.is_empty()
-    {
-        result.suggested_overview = None;
+    // --- Gate 3: suggested_overview must pass the lint, fit, and add no facts.
+    if let Some(suggestion) = result.suggested_overview.clone() {
+        let mut rejected = false;
+
+        if suggestion.is_empty() {
+            result.suggested_overview = None;
+            return Ok(());
+        }
+
+        if let Some(ctx) = context {
+            // Prose lint: the suggestion is prose that will be published, so it
+            // must not carry a hash, a path, a URL or an email.
+            if !crate::review_checks::prose_lint_checks(&suggestion, "suggested_overview")
+                .is_empty()
+            {
+                rejected = true;
+            }
+            if suggestion.chars().count() > ctx.max_overview_chars {
+                rejected = true;
+            }
+            // No new facts: every digit sequence and every capitalized word must
+            // already appear in the overview, the claims or the project name.
+            if !check_suggestion_facts(&suggestion, ctx.overview, ctx.claims, ctx.project_name) {
+                rejected = true;
+            }
+        }
+
+        if rejected {
+            result.suggested_overview = None;
+            result.suggestion_rejected = true;
+        }
     }
 
     Ok(())
 }
 
+/// The draft text the reviewer was shown, used to reject flags and suggestions
+/// that reference facts the text does not contain.
+///
+/// Public because `review_checks::run_review` is what builds it: the caller
+/// knows the project, this module only needs the values.
+pub struct ReviewContext<'a> {
+    pub overview: &'a str,
+    pub claims: &'a [String],
+    pub project_name: &'a str,
+    pub max_overview_chars: usize,
+}
+
+/// True when `phrase` appears literally in the overview or one of the claims.
+///
+/// Case-insensitive and on word boundaries, per the spec's matching rule. A
+/// phrase the model produced as a fragment (say "API" when the text says
+/// "APIs") does not count as appearing.
+fn phrase_appears(phrase: &str, ctx: &ReviewContext<'_>) -> bool {
+    if phrase.trim().is_empty() {
+        return false;
+    }
+
+    // Build the patterns lazily: this runs once per flagged phrase, so the
+    // compile cost is paid only when there is something to check.
+    let escaped = regex::escape(phrase.trim());
+    let Ok(re) = regex::Regex::new(&format!(r"(?i)\b{}\b", escaped)) else {
+        return false;
+    };
+
+    if re.is_match(ctx.overview) {
+        return true;
+    }
+    ctx.claims.iter().any(|c| re.is_match(c))
+}
+
 /// Check if suggestion adds new facts.
-#[allow(dead_code)]
 pub fn check_suggestion_facts(
     suggestion: &str,
     original_overview: &str,
@@ -370,7 +566,6 @@ pub fn check_suggestion_facts(
     true
 }
 
-#[allow(dead_code)]
 fn extract_facts(text: &str) -> Vec<String> {
     let mut facts = Vec::new();
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -404,7 +599,6 @@ fn extract_facts(text: &str) -> Vec<String> {
     facts
 }
 
-#[allow(dead_code)]
 fn extract_allowed_facts(
     original_overview: &str,
     claims: &[String],
@@ -438,7 +632,7 @@ fn extract_allowed_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ClaimVerdict, JargonFlag, PrivateFlag, ReviewCheck, Severity, Verdict};
+    use crate::model::{ClaimVerdict, Verdict};
 
     #[test]
     fn test_check_suggestion_facts_allows_existing() {
@@ -515,6 +709,7 @@ mod tests {
             overall: "invalid".to_string(),
             failed: false,
             failure_reason: None,
+            suggestion_rejected: false,
         };
         validate_structure(&mut result).unwrap();
         assert_eq!(result.overall, "needs_attention");
@@ -534,8 +729,248 @@ mod tests {
             overall: "ok".to_string(),
             failed: false,
             failure_reason: None,
+            suggestion_rejected: false,
         };
         validate_structure(&mut result).unwrap();
         assert_eq!(result.claims[0].verdict, Verdict::Unsupported);
+    }
+
+    // ---- Gate 1: one verdict per claim, indices in range, reason <= 160 chars.
+
+    fn ctx<'a>(
+        overview: &'a str,
+        claims: &'a [String],
+        name: &'a str,
+        max: usize,
+    ) -> ReviewContext<'a> {
+        ReviewContext {
+            overview,
+            claims,
+            project_name: name,
+            max_overview_chars: max,
+        }
+    }
+
+    fn guard(response: &str, ctx: &ReviewContext<'_>) -> Result<AiReviewResult> {
+        let mut result: AiReviewResult = serde_json::from_str(response).unwrap();
+        validate_structure_with(&mut result, Some(ctx))?;
+        Ok(result)
+    }
+
+    #[test]
+    fn gate_index_out_of_range_is_rejected() {
+        let claims = vec!["One claim".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":7,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let err = guard(response, &context).unwrap_err().to_string();
+        assert!(
+            err.contains("index 7"),
+            "error names the bad index: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn gate_missing_verdict_for_a_claim_is_rejected() {
+        let claims = vec!["First".to_string(), "Second".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let err = guard(response, &context).unwrap_err().to_string();
+        assert!(err.contains("no verdict for claim index 1"), "err: {}", err);
+    }
+
+    #[test]
+    fn gate_duplicate_verdict_for_one_claim_is_rejected() {
+        let claims = vec!["Only claim".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"ok"},
+            {"index":0,"verdict":"unsupported","reason":"no"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let err = guard(response, &context).unwrap_err().to_string();
+        assert!(err.contains("more than one verdict"), "err: {}", err);
+    }
+
+    #[test]
+    fn gate_over_length_reason_is_truncated() {
+        let claims = vec!["Only claim".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let long = "x".repeat(400);
+        let response = format!(
+            r#"{{"claims":[{{"index":0,"verdict":"supported","reason":"{}"}}],
+               "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}}"#,
+            long
+        );
+
+        let result = guard(&response, &context).unwrap();
+        assert!(result.claims[0].reason.chars().count() <= 163);
+        assert!(result.claims[0].reason.ends_with("..."));
+    }
+
+    // ---- Gate 2: a flag must appear literally, or it is dropped.
+
+    #[test]
+    fn gate_invented_jargon_phrase_is_dropped() {
+        let claims = vec!["Renames files in a folder".to_string()];
+        let context = ctx("Renames files in a folder", &claims, "Folder Tool", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[{"phrase":"middleware","plain":"connector"}],
+            "private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(result.jargon.is_empty(), "invented jargon must be dropped");
+    }
+
+    #[test]
+    fn gate_invented_private_phrase_is_dropped() {
+        let claims = vec!["Renames files in a folder".to_string()];
+        let context = ctx("Renames files in a folder", &claims, "Folder Tool", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[{"phrase":"Acme Corp","why":"employer"}],
+            "suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(
+            result.private.is_empty(),
+            "invented private flag must be dropped"
+        );
+    }
+
+    #[test]
+    fn gate_present_jargon_phrase_survives() {
+        let claims = vec!["Added a regex helper".to_string()];
+        let context = ctx("Built a small regex tool", &claims, "Regex Tool", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[{"phrase":"regex","plain":"pattern matching"}],
+            "private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert_eq!(
+            result.jargon.len(),
+            1,
+            "a phrase present in the text survives"
+        );
+    }
+
+    // ---- Gate 3: suggested_overview must lint-clean, fit, and add no facts.
+
+    #[test]
+    fn gate_suggestion_adding_a_number_is_rejected() {
+        let claims = vec!["Added endpoints".to_string()];
+        let context = ctx("Built a REST API", &claims, "MyProject", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":"Built 10 endpoints","overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(result.suggested_overview.is_none());
+        assert!(result.suggestion_rejected, "rejection must be recorded");
+    }
+
+    #[test]
+    fn gate_suggestion_adding_a_capitalized_word_is_rejected() {
+        let claims = vec!["Added endpoints".to_string()];
+        let context = ctx("Built an API", &claims, "MyProject", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":"Built a Database","overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(result.suggested_overview.is_none());
+        assert!(result.suggestion_rejected);
+    }
+
+    #[test]
+    fn gate_suggestion_failing_the_lint_is_rejected() {
+        let claims = vec!["Added endpoints".to_string()];
+        let context = ctx("Built an API", &claims, "MyProject", 700);
+        // Contains a 7+ char hex string, which the prose lint treats as a leak.
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],
+            "suggested_overview":"Built an API using deadbeef","overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(result.suggested_overview.is_none());
+        assert!(result.suggestion_rejected);
+    }
+
+    #[test]
+    fn gate_suggestion_too_long_is_rejected() {
+        let claims = vec!["Added endpoints".to_string()];
+        let context = ctx("Built an API", &claims, "MyProject", 20);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],
+            "suggested_overview":"Built an API with far more words than the cap allows","overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert!(result.suggested_overview.is_none());
+        assert!(result.suggestion_rejected);
+    }
+
+    #[test]
+    fn gate_clean_suggestion_is_kept_and_not_marked_rejected() {
+        let claims = vec!["Added endpoints".to_string()];
+        let context = ctx("Built an API", &claims, "MyProject", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],
+            "suggested_overview":"Built an API with endpoints","overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert_eq!(
+            result.suggested_overview.as_deref(),
+            Some("Built an API with endpoints")
+        );
+        assert!(!result.suggestion_rejected);
+    }
+
+    // ---- Gate 4: overall is forced by unsupported claims and private flags.
+
+    #[test]
+    fn gate_overall_forced_to_needs_attention_on_unsupported() {
+        let claims = vec!["Only claim".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"unsupported","reason":"no evidence"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert_eq!(result.overall, "needs_attention");
+    }
+
+    #[test]
+    fn gate_overall_forced_to_needs_attention_on_private_flag() {
+        let claims = vec!["Works on Acme tools".to_string()];
+        let context = ctx("Built tooling", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[{"phrase":"Acme","why":"employer"}],
+            "suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert_eq!(result.overall, "needs_attention");
+    }
+
+    #[test]
+    fn gate_ok_overall_survives_when_nothing_forces_it() {
+        let claims = vec!["Only claim".to_string()];
+        let context = ctx("An overview", &claims, "Proj", 700);
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let result = guard(response, &context).unwrap();
+        assert_eq!(result.overall, "ok");
+    }
+
+    #[test]
+    fn context_bearing_validator_is_the_public_entry_point() {
+        let claims = vec!["Only claim".to_string()];
+        let response = r#"{"claims":[{"index":0,"verdict":"supported","reason":"fine"}],
+            "jargon":[],"private":[],"suggested_overview":null,"overall":"ok"}"#;
+
+        let result =
+            validate_ai_response_with_context(response, "An overview", &claims, "Proj", 700)
+                .unwrap();
+        assert_eq!(result.overall, "ok");
+        assert!(!result.failed);
     }
 }

@@ -690,6 +690,7 @@ pub fn run_review(
                     overall: "needs_attention".to_string(),
                     failed: true,
                     failure_reason: Some("Same model used for writer and reviewer".to_string()),
+                    suggestion_rejected: false,
                 })
             } else {
                 // Warn on shared provider prefix
@@ -744,7 +745,21 @@ pub fn run_review(
                     config,
                 );
 
-                match call_reviewer(&client, &request, &cache_key, &ai_config, force) {
+                let review_ctx = crate::review_ai::ReviewContext {
+                    overview: &project.overview,
+                    claims: &claims_text,
+                    project_name: &project.name,
+                    max_overview_chars: config.max_overview_chars,
+                };
+
+                match call_reviewer(
+                    &client,
+                    &request,
+                    &cache_key,
+                    &ai_config,
+                    force,
+                    Some(&review_ctx),
+                ) {
                     Ok(result) => Some(result),
                     Err(e) => {
                         eprintln!("AI review failed for {}: {}", project.name, e);
@@ -756,6 +771,7 @@ pub fn run_review(
                             overall: "needs_attention".to_string(),
                             failed: true,
                             failure_reason: Some(e.to_string()),
+                            suggestion_rejected: false,
                         })
                     }
                 }
@@ -1134,6 +1150,7 @@ mod tests {
                 overall: "ok".to_string(),
                 failed: false,
                 failure_reason: None,
+                suggestion_rejected: false,
             }),
             text_hash: "abc123".to_string(),
             review_model: "review-model".to_string(),
