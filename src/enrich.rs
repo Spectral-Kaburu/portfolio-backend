@@ -459,15 +459,12 @@ fn generate_narrative(
     }
 }
 
-/// Default path of the file `ai models` (enrich role) writes to.
-const DEFAULT_CONFIG_PATH: &str = "config.toml";
-
 /// Run AI models command for enrich role.
 ///
 /// The writer picker is the same shape as the reviewer's: list, pick, probe,
 /// save to `[ai] model` (format-preserving), and fail if the probe gets no
 /// answer so a chosen-but-broken model is never written to the config.
-pub fn run_ai_models_enrich(config: &crate::config::Config) -> Result<()> {
+pub fn run_ai_models_enrich(config: &crate::config::Config, config_path: &Path) -> Result<()> {
     let client = HttpChatClient::new(&config.ai)?;
     let models = client.list_models_sync().context("Failed to list models")?;
 
@@ -505,22 +502,6 @@ pub fn run_ai_models_enrich(config: &crate::config::Config) -> Result<()> {
 
     println!("\nProbing model: {}", chosen);
     let model = probe_enrich_model(&client, chosen)?;
-
-    let path = Path::new(DEFAULT_CONFIG_PATH);
-    if path.exists() {
-        save_writer_model(path, chosen)?;
-        println!(
-            "Saved writer model '{}' to {} ([ai] model)",
-            chosen,
-            path.display()
-        );
-    } else {
-        println!(
-            "No {} in this directory; nothing saved. Writer model: {}",
-            DEFAULT_CONFIG_PATH, chosen
-        );
-    }
-
     println!("Probe: {}", if model { "ok" } else { "no answer" });
 
     if !model {
@@ -529,6 +510,13 @@ pub fn run_ai_models_enrich(config: &crate::config::Config) -> Result<()> {
             chosen
         );
     }
+
+    save_writer_model(config_path, chosen)?;
+    println!(
+        "Saved writer model '{}' to {} ([ai] model)",
+        chosen,
+        config_path.display()
+    );
 
     Ok(())
 }
