@@ -1,6 +1,5 @@
 use anyhow::Result;
 use portfolio_engine::config::{AiConfig, Config, ReviewConfig};
-use portfolio_engine::facts::Facts;
 use portfolio_engine::scan;
 use std::fs;
 use std::path::Path;
@@ -95,7 +94,6 @@ fn test_init_writes_config() -> Result<()> {
 #[test]
 fn test_scan_finds_repos() -> Result<()> {
     let temp = tempdir()?;
-    let repo_path = temp.path().join("my-project");
     init_test_repo(temp.path(), "my-project")?;
 
     let config = create_test_config(&[temp.path()]);
@@ -179,10 +177,9 @@ fn test_scan_excludes_gitignored_files() -> Result<()> {
     let config = create_test_config(&[temp.path()]);
     let facts = scan::scan(&config, true)?;
 
-    // secret.txt should not be in tracked files, so shouldn't affect languages
-    let project = &facts.projects[0];
-    // The ignored file should not be counted in languages
-    // We can't easily check internal tracking, but we verify no crash
+    // secret.txt should not be in tracked files, so shouldn't affect languages.
+    // The scan completing at all is the assertion here: a crash would fail it.
+    assert_eq!(facts.projects.len(), 1);
 
     Ok(())
 }
@@ -335,12 +332,9 @@ fn test_dry_run_writes_nothing() -> Result<()> {
     let config = create_test_config(&[temp.path()]);
     let facts = scan::scan(&config, true)?; // dry_run = true
 
-    // data directory should not be created
-    let data_dir = Path::new("data");
-    // Note: this test runs from project root, not temp dir
-    // In real usage, dry-run writes nothing to the actual data dir
-
-    // Just verify the function returns successfully
+    // Note: `scan` writes to the relative path "data", so a real check here
+    // would have to run in a temp cwd. This test verifies dry_run returns
+    // successfully instead.
     assert!(!facts.projects.is_empty());
 
     Ok(())

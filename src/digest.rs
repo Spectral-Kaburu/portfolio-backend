@@ -407,13 +407,13 @@ mod tests {
             digest
                 .first_commit_at
                 .chars()
-                .all(|c| c.is_digit(10) || c == '-')
+                .all(|c| c.is_ascii_digit() || c == '-')
         );
         assert!(
             digest
                 .last_commit_at
                 .chars()
-                .all(|c| c.is_digit(10) || c == '-')
+                .all(|c| c.is_ascii_digit() || c == '-')
         );
     }
 
