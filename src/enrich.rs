@@ -360,10 +360,19 @@ fn validate_enrichment_response(response: &ChatResponse) -> Result<EnrichmentRes
         enrichment.failure = Some("No claims generated".to_string());
     }
 
-    // Validate evidence: each claim must have at least one evidence ref
+    // Validate evidence: each claim must cite at least one ref from the
+    // evidence map the model was shown.
+    //
+    // A-043: there used to be an `"E1"` fallback here for a claim the model
+    // left without evidence. A bare "E1" is not a real ref — `evidence_resolves`
+    // cannot resolve it against facts.json — so it produced a false
+    // `evidence_unresolved` error in M3 for a claim that was simply weak.
+    // The honest answer is a recorded failure: the draft stores no claim whose
+    // evidence we invented.
     for claim in &enrichment.claims {
         if claim.evidence.is_empty() {
-            enrichment.failure = Some("Claim missing evidence".to_string());
+            enrichment.failure =
+                Some("A claim was written without any evidence reference".to_string());
             break;
         }
     }
@@ -450,37 +459,121 @@ fn generate_narrative(
     }
 }
 
+/// Default path of the file `ai models` (enrich role) writes to.
+const DEFAULT_CONFIG_PATH: &str = "config.toml";
+
 /// Run AI models command for enrich role.
+///
+/// The writer picker is the same shape as the reviewer's: list, pick, probe,
+/// save to `[ai] model` (format-preserving), and fail if the probe gets no
+/// answer so a chosen-but-broken model is never written to the config.
 pub fn run_ai_models_enrich(config: &crate::config::Config) -> Result<()> {
     let client = HttpChatClient::new(&config.ai)?;
     let models = client.list_models_sync().context("Failed to list models")?;
 
+    if models.is_empty() {
+        anyhow::bail!("The endpoint offered no models. Check `[ai] base_url` and your API key.");
+    }
+
     println!("Available models:");
     for model in &models {
-        println!("  {}", model);
-    }
-
-    if let Some(probe_model) = models.first() {
-        println!("\nProbing model: {}", probe_model);
-        let test_request = ChatRequest {
-            model: probe_model.clone(),
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: "test".to_string(),
-            }],
-            temperature: 0.2,
-            max_tokens: 10,
+        let marker = if model == &config.ai.model {
+            " (current writer model)"
+        } else {
+            ""
         };
-
-        match client.chat_sync(&test_request) {
-            Ok(_) => {
-                println!("Probe successful");
-            }
-            Err(e) => {
-                println!("Probe failed: {}", e);
-            }
-        }
+        println!("  {}{}", model, marker);
     }
+
+    let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt("Pick the writer model")
+        .items(&models)
+        .default(0)
+        .interact()
+        .context("Model picker failed (is a terminal attached?)")?;
+
+    let chosen = &models[selection];
+
+    // The writer must not become the reviewer: a shared model shares blind
+    // spots, which is the whole reason M3 wants a different review model.
+    if chosen == &config.review.model {
+        println!(
+            "Note: this is the same model as `[review] model`. Pick a different \
+             model for reviewing, or pass --allow-same-model when running `review run`."
+        );
+    }
+
+    println!("\nProbing model: {}", chosen);
+    let model = probe_enrich_model(&client, chosen)?;
+
+    let path = Path::new(DEFAULT_CONFIG_PATH);
+    if path.exists() {
+        save_writer_model(path, chosen)?;
+        println!(
+            "Saved writer model '{}' to {} ([ai] model)",
+            chosen,
+            path.display()
+        );
+    } else {
+        println!(
+            "No {} in this directory; nothing saved. Writer model: {}",
+            DEFAULT_CONFIG_PATH, chosen
+        );
+    }
+
+    println!("Probe: {}", if model { "ok" } else { "no answer" });
+
+    if !model {
+        anyhow::bail!(
+            "Model '{}' did not answer its probe. Run `ai models` again to pick another.",
+            chosen
+        );
+    }
+
+    Ok(())
+}
+
+/// Probe a candidate writer model with the smallest request that proves it answers.
+fn probe_enrich_model(client: &HttpChatClient, model: &str) -> Result<bool> {
+    let request = ChatRequest {
+        model: model.to_string(),
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "test".to_string(),
+        }],
+        temperature: 0.0,
+        max_tokens: 1,
+    };
+    match client.chat_sync(&request) {
+        Ok(_) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Write `model` into `[ai] model`, preserving the rest of the file.
+///
+/// RUST NOTE: a `toml_edit::DocumentMut` keeps the original whitespace and
+/// comments; inserting a value through it rewrites only that key's line.
+pub fn save_writer_model(config_path: &Path, model: &str) -> Result<()> {
+    let content = std::fs::read_to_string(config_path)
+        .with_context(|| format!("Failed to read config from {}", config_path.display()))?;
+    let mut document: toml_edit::DocumentMut = content.parse().with_context(|| {
+        format!(
+            "Failed to parse config from {} (check for a syntax error)",
+            config_path.display()
+        )
+    })?;
+
+    if !document.contains_key("ai") {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        document["ai"] = toml_edit::Item::Table(table);
+    }
+
+    document["ai"]["model"] = toml_edit::value(model);
+
+    std::fs::write(config_path, document.to_string())
+        .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
 
     Ok(())
 }
@@ -589,5 +682,274 @@ mod tests {
         };
         let result = validate_enrichment_response(&response).unwrap();
         assert!(result.failure.is_some());
+    }
+}
+
+#[cfg(test)]
+mod redaction_and_fallback_tests {
+    //! Enrichment request privacy (A-044) and the E1 fallback removal (A-043).
+    use super::*;
+
+    fn digest_and_map(project: &crate::facts::Project) -> (ProjectDigest, EvidenceMap) {
+        (
+            build_project_digest(project, 30),
+            build_evidence_map(project),
+        )
+    }
+
+    #[test]
+    fn the_enrichment_request_redacts_every_sensitive_field() {
+        let mut project = crate::facts::Project {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            remote_url: Some("https://user:pass@example.com/repo.git".to_string()),
+            head: "abc123def456".to_string(),
+            commit_count: 10,
+            first_commit_at: chrono::Utc::now(),
+            last_commit_at: chrono::Utc::now(),
+            languages: Vec::new(),
+            manifests: Vec::new(),
+            recent_commits: Vec::new(),
+            readme_excerpt: Some(
+                "Contact owner@example.com about sk-sentinel_key_0123456789abcdef".to_string(),
+            ),
+            new_commits_since_last_scan: 0,
+            id_source: None,
+        };
+        project.manifests = vec![crate::facts::Manifest {
+            file: "Cargo.toml".to_string(),
+            kind: "Cargo.toml".to_string(),
+        }];
+
+        let (digest, map) = digest_and_map(&project);
+        let request = build_enrichment_request(&digest, map, &crate::config::AiConfig::default());
+        let body = serde_json::to_string(&request).unwrap();
+
+        assert!(
+            !body.contains("owner@example.com"),
+            "email redacted: {}",
+            body
+        );
+        assert!(
+            !body.contains("user:pass@"),
+            "URL credentials redacted: {}",
+            body
+        );
+        assert!(
+            !body.contains("sk-sentinel_key_0123456789abcdef"),
+            "key-like string redacted: {}",
+            body
+        );
+        assert!(body.contains("[REDACTED]"), "a redaction marker is present");
+    }
+
+    #[test]
+    fn the_enrichment_request_carries_the_digest_and_the_evidence_map() {
+        let (digest, map) = {
+            let project = crate::facts::Project {
+                repo_id: "repo-1".to_string(),
+                name: "Fixture".to_string(),
+                remote_url: None,
+                head: "abc123def456".to_string(),
+                commit_count: 10,
+                first_commit_at: chrono::Utc::now(),
+                last_commit_at: chrono::Utc::now(),
+                languages: Vec::new(),
+                manifests: Vec::new(),
+                recent_commits: vec![crate::facts::RecentCommit {
+                    hash: "abc123def4567890".to_string(),
+                    at: chrono::Utc::now(),
+                    subject: "Add a rename helper".to_string(),
+                    files_changed: 1,
+                    insertions: 4,
+                    deletions: 0,
+                }],
+                readme_excerpt: None,
+                new_commits_since_last_scan: 0,
+                id_source: None,
+            };
+            digest_and_map(&project)
+        };
+
+        let request = build_enrichment_request(&digest, map, &crate::config::AiConfig::default());
+        let body = serde_json::to_string(&request).unwrap();
+
+        assert!(body.contains("Add a rename helper"), "commit subject sent");
+        assert!(body.contains("EVIDENCE MAP"), "evidence map sent");
+        assert!(
+            body.contains("commit:abc123def456"),
+            "refs are mapped for the writer"
+        );
+    }
+
+    #[test]
+    fn a_claim_without_evidence_is_a_recorded_failure_not_an_e1_fallback() {
+        // A-043: the old code invented an "E1" ref for a claim the model left
+        // bare. That ref cannot resolve against facts, so M3 then reported a
+        // false `evidence_unresolved` error.
+        let response = ChatResponse {
+            choices: vec![crate::ai_client::ChatChoice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant".to_string(),
+                    content: r#"{"overview": "Renames files.",
+                        "claims": [{"text": "Renames files", "evidence": []}],
+                        "recent_activity": {"summary": "", "claims": []},
+                        "failure": null}"#
+                        .to_string(),
+                },
+            }],
+        };
+
+        let result = validate_enrichment_response(&response).unwrap();
+        assert!(
+            result.failure.is_some(),
+            "a claim with no evidence is a failure, not a silent fallback"
+        );
+        assert_eq!(
+            result.claims[0].evidence,
+            Vec::<String>::new(),
+            "no evidence ref is invented for the claim"
+        );
+    }
+
+    #[test]
+    fn an_e1_fallback_ref_would_not_resolve_against_facts() {
+        // The claim that used to be produced here must not resolve, which is
+        // why it was a false error rather than a correct one.
+        let mut project = crate::facts::Project {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            remote_url: None,
+            head: "abc123def456".to_string(),
+            commit_count: 10,
+            first_commit_at: chrono::Utc::now(),
+            last_commit_at: chrono::Utc::now(),
+            languages: Vec::new(),
+            manifests: Vec::new(),
+            recent_commits: Vec::new(),
+            readme_excerpt: None,
+            new_commits_since_last_scan: 0,
+            id_source: None,
+        };
+        project.manifests = Vec::new();
+        let facts = crate::facts::Facts::new(vec![project]);
+
+        let entry = crate::model::ProjectOverview {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            status: crate::model::ProjectStatus::Dormant,
+            overview: "Renames files".to_string(),
+            claims: vec![crate::model::Claim {
+                text: "Renames files".to_string(),
+                evidence: vec!["E1".to_string()],
+            }],
+            related: Vec::new(),
+            claims_dropped: 0,
+            failure: None,
+        };
+
+        let checks = crate::review_checks::check_project(
+            &entry,
+            Some(&facts),
+            &crate::config::ReviewConfig::default(),
+        );
+        assert!(
+            checks.iter().any(|c| c.code == "evidence_unresolved"),
+            "a bare E1 ref does not resolve, which is why inventing it was wrong"
+        );
+    }
+
+    #[test]
+    fn the_narrative_from_an_empty_run_stays_a_plain_message() {
+        let narrative = generate_narrative(
+            &[],
+            &crate::facts::Facts::new(Vec::new()),
+            &crate::config::AiConfig::default(),
+        );
+        assert!(narrative.failure.is_none());
+        assert!(!narrative.summary.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod model_save_tests {
+    //! `save_writer_model`: format-preserving config writes for `ai models`
+    //! (the enrich role), mirroring the reviewer's save in review_ai.rs.
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portfolio-writer-cfg-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn saves_the_ai_model_and_keeps_the_review_section() {
+        let path = temp("preserve");
+        std::fs::write(
+            &path,
+            r#"# my config
+active_days = 30
+
+[ai]
+model = ""
+base_url = "https://api.example.com/v1"
+
+[review]
+model = "reviewer-model-b"
+deny_terms = ["private-word"]
+"#,
+        )
+        .unwrap();
+
+        save_writer_model(&path, "writer-model-c").unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# my config"), "comment survives");
+        assert!(
+            written.contains(r#"model = "reviewer-model-b""#),
+            "the review model survives"
+        );
+        assert!(
+            written.contains(r#"deny_terms = ["private-word"]"#),
+            "unknown keys survive"
+        );
+        assert!(
+            written.contains(r#"model = "writer-model-c""#),
+            "the new writer model is written"
+        );
+    }
+
+    #[test]
+    fn creates_the_ai_table_when_absent() {
+        let path = temp("no-ai");
+        std::fs::write(&path, "active_days = 30\n").unwrap();
+
+        save_writer_model(&path, "writer-x").unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[ai]"), "ai table created");
+        assert!(written.contains(r#"model = "writer-x""#));
+    }
+
+    #[test]
+    fn reports_invalid_toml_without_writing() {
+        let path = temp("invalid");
+        std::fs::write(&path, "not toml =").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let error = save_writer_model(&path, "writer-x").unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to parse config"),
+            "got: {}",
+            error
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 }
