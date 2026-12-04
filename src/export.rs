@@ -140,7 +140,7 @@ pub fn build_reviewed_export(
     //
     // The exported set is the source of truth for the set hash: it holds the
     // repo_ids whose published text the approved narrative was written from.
-    let approved_set_hash = crate::decisions::compute_approved_set_hash(overrides);
+    let approved_set_hash = crate::decisions::approved_set_hash_for_draft(overrides, draft);
     let recent_activity = build_reviewed_activity(
         &overrides.narrative,
         &draft.recent_activity,
@@ -243,6 +243,19 @@ pub fn filter_related(related: &[String], exported_names: &HashSet<String>) -> V
         .filter(|name| exported_names.contains(*name))
         .cloned()
         .collect()
+}
+
+/// Serialize any serde value to `path`, atomically (write to a sibling temp
+/// file, then rename over the target).
+///
+/// Atomic so a crash mid-write cannot leave a half-written `reviewed.json` or
+/// `narrative.review.json` behind for the next command to read.
+pub fn write_json_atomic<T: serde::Serialize>(value: &T, path: &Path) -> Result<()> {
+    let content = serde_json::to_string_pretty(value).context("Failed to serialize JSON")?;
+    let tmp_path = path.with_extension("tmp");
+    std::fs::write(&tmp_path, content).context("Failed to write temp file")?;
+    std::fs::rename(&tmp_path, path).context("Failed to rename temp file")?;
+    Ok(())
 }
 
 /// Write reviewed export to JSON file atomically.
@@ -363,13 +376,36 @@ fn prose_lint_checks(text: &str, location: &str) -> Vec<crate::model::ReviewChec
     checks
 }
 
-/// Run export command.
+/// Run export with the default paths (`data/enriched.draft.json`,
+/// `overrides.toml`, `data/facts.json`).
+///
+/// Compatibility entry point for the CLI wiring as it stands. Callers that
+/// steer their own paths use [`run_export_with_paths`].
 pub fn run_export(config: &ReviewConfig, output_path: &std::path::Path) -> anyhow::Result<()> {
+    run_export_with_paths(
+        config,
+        std::path::Path::new("data/enriched.draft.json"),
+        std::path::Path::new("overrides.toml"),
+        std::path::Path::new("data/facts.json"),
+        output_path,
+    )
+}
+
+/// Run export command.
+///
+/// Every input path is passed in so `--draft`, `--overrides` and `--facts` on
+/// the CLI actually steer the export, and so tests can drive it from a temp dir
+/// without touching the repo's real data. The config is the full one because
+/// `[review]` settings (overview length, deny terms) gate the exported text.
+pub fn run_export_with_paths(
+    config: &ReviewConfig,
+    draft_path: &std::path::Path,
+    overrides_path: &std::path::Path,
+    facts_path: &std::path::Path,
+    output_path: &std::path::Path,
+) -> anyhow::Result<()> {
     use crate::facts::Facts;
     use crate::model::Draft;
-
-    let draft_path = std::path::Path::new("data/enriched.draft.json");
-    let overrides_path = std::path::Path::new("overrides.toml");
 
     if !draft_path.exists() {
         return Err(anyhow::anyhow!(
@@ -384,7 +420,10 @@ pub fn run_export(config: &ReviewConfig, output_path: &std::path::Path) -> anyho
     let overrides =
         crate::decisions::load_overrides(overrides_path).context("Failed to load overrides")?;
 
-    let facts_path = std::path::Path::new("data/facts.json");
+    // Facts are optional: the export never publishes evidence, it only needs
+    // them to re-run the error-level checks at export time. A missing file
+    // with a draft present is a legitimate older-layout state, so the export
+    // proceeds with the mechanical checks only.
     let facts = if facts_path.exists() {
         let facts_content = std::fs::read_to_string(facts_path).context("Failed to read facts")?;
         Some(Facts::from_json(&facts_content)?)
@@ -547,8 +586,10 @@ mod tests {
             .extend([alpha.clone(), beta.clone(), gamma.clone()]);
 
         // Gamma is hidden, Beta approved, Alpha approved.
-        let mut gamma_entry = ProjectDecision::default();
-        gamma_entry.decision = Decision::Hidden;
+        let gamma_entry = ProjectDecision {
+            decision: Decision::Hidden,
+            ..ProjectDecision::default()
+        };
         let overrides = overrides_of(vec![
             ("repo-alpha", approved(&alpha.overview, None)),
             ("repo-beta", approved(&beta.overview, None)),
@@ -589,9 +630,11 @@ mod tests {
             failure: None,
         };
 
-        let mut ghost_entry = ProjectDecision::default();
-        ghost_entry.decision = Decision::Hidden;
-        let mut overrides = overrides_of(vec![
+        let ghost_entry = ProjectDecision {
+            decision: Decision::Hidden,
+            ..ProjectDecision::default()
+        };
+        let overrides = overrides_of(vec![
             ("repo-alpha", approved(&alpha.overview, None)),
             ("repo-ghost", ghost_entry),
         ]);
@@ -647,7 +690,7 @@ mod tests {
 
         // Approved with the right set hash -> exported.
         let mut overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
-        let set_hash = crate::decisions::compute_approved_set_hash(&overrides);
+        let set_hash = crate::decisions::approved_set_hash_for_draft(&overrides, &draft);
         overrides.narrative = NarrativeDecision {
             decision: Decision::Approved,
             approved_hash: Some(compute_text_hash(&draft.recent_activity.summary)),
@@ -660,7 +703,7 @@ mod tests {
 
         // An owner-edited summary replaces the generated one.
         let mut overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
-        let set_hash = crate::decisions::compute_approved_set_hash(&overrides);
+        let set_hash = crate::decisions::approved_set_hash_for_draft(&overrides, &draft);
         // The hash lives in the *generated* text, but the exported text is the
         // override's summary, so the staleness comparison must use the draft
         // text. An edit therefore always reads as stale until `review
@@ -698,22 +741,22 @@ mod tests {
     fn approved_set_hash_tracks_approved_text() {
         let alpha = project("repo-alpha", "Alpha", vec![]);
         let beta = project("repo-beta", "Beta", vec![]);
+        // The draft is what supplies a project's published text when the owner
+        // set no override, so the hash must be computed against it.
+        let mut draft = Draft::default();
+        draft.projects.extend([alpha.clone(), beta.clone()]);
         let mut overrides = overrides_of(vec![
             ("repo-alpha", approved(&alpha.overview, None)),
             ("repo-beta", approved(&beta.overview, None)),
         ]);
-        let ids: HashSet<String> = ["repo-alpha", "repo-beta"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let first = crate::decisions::compute_approved_set_hash(&overrides);
+        let first = crate::decisions::approved_set_hash_for_draft(&overrides, &draft);
 
         // Owner re-edits Alpha's published text -> different hash.
         overrides.projects.insert(
             "repo-alpha".to_string(),
             approved("Another look at Alpha.", Some("Another look at Alpha.")),
         );
-        let second = crate::decisions::compute_approved_set_hash(&overrides);
+        let second = crate::decisions::approved_set_hash_for_draft(&overrides, &draft);
         assert_ne!(first, second);
 
         // Same text again -> same hash, so unchanged text does not look stale.
@@ -728,7 +771,10 @@ mod tests {
             "repo-alpha".to_string(),
             approved("Another look at Alpha.", Some("Another look at Alpha.")),
         );
-        assert_eq!(second, crate::decisions::compute_approved_set_hash(&again));
+        assert_eq!(
+            second,
+            crate::decisions::approved_set_hash_for_draft(&again, &draft)
+        );
     }
 
     /// Sorting honours `order` ascending, unset last, then name.
