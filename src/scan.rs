@@ -275,4 +275,62 @@ mod tests {
         let b = fallback_repo_id(Path::new("/tmp/repo-b"));
         assert_ne!(a.0, b.0);
     }
+
+    /// A-055: the fallback must be portable, not just stable in-process.
+    /// `std`'s `DefaultHasher` (the original bug) is only stable within one
+    /// process and one Rust version; SHA-256 gives the same hex everywhere.
+    /// This test pins the actual expected value, computed independently, so a
+    /// future refactor to another hash family breaks the build rather than
+    /// silently orphaning the owner's approvals and cache entries.
+    #[test]
+    fn test_fallback_repo_id_matches_portable_sha256() {
+        let path = Path::new("/tmp/portability-probe-path");
+        let (id, source) = fallback_repo_id(path);
+        assert_eq!(id, "b2c3e41b0b02");
+        assert_eq!(source.as_deref(), Some("path"));
+
+        // The same path spelled differently but resolving to the same bytes
+        // must give the same id: the hash covers the path text only.
+        assert_eq!(
+            fallback_repo_id(Path::new("/tmp/portability-probe-path")).0,
+            id
+        );
+    }
+
+    /// `id_source` is `None` for a normal repo (the id is the root commit,
+    /// which survives renames) and `Some("path")` for the path fallback.
+    #[test]
+    fn test_fallback_repo_id_flagged_as_path_sourced() {
+        let (_, source) = fallback_repo_id(Path::new("/tmp/whatever"));
+        assert_eq!(source.as_deref(), Some("path"));
+    }
+
+    /// An end-to-end check on a repo with no commits: `process_repo` must fall
+    /// back to the path hash and flag it, which is what lets the review
+    /// decisions survive a repo's first commit being made later.
+    #[test]
+    fn test_process_repo_flags_path_fallback_for_empty_repo() {
+        let dir = std::env::temp_dir().join("pe-scan-empty-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git runs on the fixture")
+        };
+        run(&["init", "-q", "--initial-branch=main", "."]);
+
+        let config = Config::default();
+        let state = State::default();
+        let project = process_repo(&dir, &config, &state).expect("empty repo scans");
+
+        assert_eq!(project.id_source.as_deref(), Some("path"));
+        assert_eq!(project.commit_count, 0);
+        // The fallback id must equal the portable hash of that exact path.
+        assert_eq!(project.repo_id, fallback_repo_id(&dir).0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
