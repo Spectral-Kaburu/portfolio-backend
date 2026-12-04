@@ -206,28 +206,6 @@ fn ask_toggles(overrides: &mut crate::model::Overrides, repo_id: &str) -> Result
     Ok(())
 }
 
-/// Run the interactive review loop, writing decisions to the default
-/// `overrides.toml`.
-///
-/// Compatibility entry point for the CLI wiring as it stands; callers that
-/// steer where decisions land use [`run_interactive_loop_with_path`].
-pub fn run_interactive_loop(
-    report: &ReviewReport,
-    draft: &crate::model::Draft,
-    overrides: &mut crate::model::Overrides,
-    facts: &crate::facts::Facts,
-    config: &ReviewConfig,
-) -> Result<()> {
-    run_interactive_loop_with_path(
-        report,
-        draft,
-        overrides,
-        facts,
-        config,
-        Path::new("overrides.toml"),
-    )
-}
-
 /// Run the interactive review loop.
 ///
 /// The overrides path is passed in rather than hardcoded so the loop is testable

@@ -259,33 +259,6 @@ pub fn has_blocking_errors(checks: &[ReviewCheck]) -> bool {
     checks.iter().any(|c| c.severity == Severity::Error)
 }
 
-/// Run the narrative command with the default paths (`data/facts.json`,
-/// `data/enriched.draft.json`, `overrides.toml`).
-///
-/// Compatibility entry point for the CLI wiring as it stands: the `[ai]`
-/// settings come from the default `config.toml`, and the caller's `[review]`
-/// config is what steers the checks. New callers that steer their own paths
-/// use [`run_narrative_review_with_paths`].
-pub fn run_narrative_review(review_config: &ReviewConfig, dry_run: bool) -> Result<()> {
-    let config_path = std::path::PathBuf::from("config.toml");
-    let mut config = crate::config::Config::load(&config_path)
-        .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
-    // The caller already chose the review settings; only borrow the `[ai]`
-    // block from the file, which this module needs for the network path.
-    config.review = review_config.clone();
-
-    run_narrative_review_with_paths(
-        &config,
-        std::path::Path::new("data/facts.json"),
-        std::path::Path::new("data/enriched.draft.json"),
-        std::path::Path::new("overrides.toml"),
-        dry_run,
-        false,
-        false,
-    )
-    .context("Narrative review failed")
-}
-
 /// Run the narrative command: regenerate, check, review (unless `--dry-run`),
 /// then let the owner approve, edit or reject the result.
 ///

@@ -376,21 +376,6 @@ fn prose_lint_checks(text: &str, location: &str) -> Vec<crate::model::ReviewChec
     checks
 }
 
-/// Run export with the default paths (`data/enriched.draft.json`,
-/// `overrides.toml`, `data/facts.json`).
-///
-/// Compatibility entry point for the CLI wiring as it stands. Callers that
-/// steer their own paths use [`run_export_with_paths`].
-pub fn run_export(config: &ReviewConfig, output_path: &std::path::Path) -> anyhow::Result<()> {
-    run_export_with_paths(
-        config,
-        std::path::Path::new("data/enriched.draft.json"),
-        std::path::Path::new("overrides.toml"),
-        std::path::Path::new("data/facts.json"),
-        output_path,
-    )
-}
-
 /// Run export command.
 ///
 /// Every input path is passed in so `--draft`, `--overrides` and `--facts` on
