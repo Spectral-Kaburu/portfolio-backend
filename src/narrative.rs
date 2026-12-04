@@ -367,6 +367,10 @@ pub fn run_narrative_review_with_paths(
         &review_config.model,
     );
 
+    let cache_dir = draft_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("cache");
     let mut suggestion: Option<String> = None;
     let mut reviewer_failed = false;
     match crate::review_ai::call_reviewer(
@@ -383,6 +387,7 @@ pub fn run_narrative_review_with_paths(
             project_name: &approved_names.join(", "),
             max_overview_chars: review_config.max_overview_chars,
         }),
+        &cache_dir,
     ) {
         Ok(result) => {
             if result.failed {
