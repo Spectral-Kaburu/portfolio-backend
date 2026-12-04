@@ -248,7 +248,10 @@ pub enum Decision {
 }
 
 /// Project override/decision from overrides.toml.
+// RUST NOTE: container-level `serde(default)` fills omitted fields from the
+// type's `Default` implementation, so hand-written overrides can stay sparse.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(dead_code)]
 pub struct ProjectDecision {
     pub ai: bool,
@@ -276,6 +279,7 @@ impl Default for ProjectDecision {
 
 /// Narrative override/decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(dead_code)]
 pub struct NarrativeDecision {
     pub decision: Decision,
@@ -297,6 +301,7 @@ impl Default for NarrativeDecision {
 
 /// All overrides loaded from overrides.toml.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(dead_code)]
 pub struct Overrides {
     pub projects: IndexMap<String, ProjectDecision>,
@@ -374,5 +379,22 @@ mod rfc3339 {
         DateTime::parse_from_rfc3339(&s)
             .map(|dt| dt.with_timezone(&Utc))
             .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_overrides_use_documented_defaults() {
+        let overrides: Overrides =
+            toml::from_str("[projects.\"repo-1\"]\noverview = \"Owner-edited text\"\n").unwrap();
+
+        let project = &overrides.projects["repo-1"];
+        assert!(project.ai);
+        assert_eq!(project.decision, Decision::Pending);
+        assert_eq!(project.overview.as_deref(), Some("Owner-edited text"));
+        assert_eq!(overrides.narrative.decision, Decision::Pending);
     }
 }
