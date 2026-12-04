@@ -62,10 +62,20 @@ fn toml_value(value: &toml::Value) -> toml_edit::Value {
 
 /// Write only the keys we own, leaving comments, key order and every unknown
 /// key in the parsed document untouched.
+///
+/// A key we own but no longer carry (`None`, e.g. `status` after the Built
+/// toggle is turned off) is *removed* rather than left behind: `toml::Value`
+/// cannot tell "absent" from "cleared", so a stale key would survive the edit
+/// and every later read would see the old value.
 fn set_owned(table: &mut toml_edit::Table, owned: &toml::Table, keys: &[&str]) {
     for key in keys {
-        if let Some(value) = owned.get(*key) {
-            table[*key] = toml_edit::value(toml_value(value));
+        match owned.get(*key) {
+            Some(value) => {
+                table[*key] = toml_edit::value(toml_value(value));
+            }
+            None => {
+                table.remove(key);
+            }
         }
     }
 }
@@ -333,12 +343,9 @@ pub enum StatusOutcome {
     PendingOrStale,
 }
 
-/// SHA-256 over the sorted list of approved repo ids with their approved hash.
-///
-/// Any change to the approved set, or to any approved text, changes this hash,
-/// which is what makes the narrative's `approved_set_hash` a staleness signal.
-/// SHA-256 of the sorted approved repo_ids with the SHA-256 of their CURRENT
-/// published text (spec: `approved_set_hash` under `[narrative]`).
+/// SHA-256 over the sorted list of approved repo ids with the SHA-256 of the
+/// text the narrative was written from (spec: `approved_set_hash` under
+/// `[narrative]`).
 ///
 /// The current published text is hashed, not the stored `approved_hash`,
 /// because a project whose text changed without re-approval is exactly what
@@ -347,15 +354,34 @@ pub enum StatusOutcome {
 /// value, an owner editing an approved overview would leave a narrative that
 /// no longer matches the projects it describes.
 ///
+/// `published_text_override` supplies the draft overview for projects whose
+/// owner never set an override, so this hash stays comparable to the one the
+/// narrative was approved against. Without it an entry with no `overview`
+/// would hash the empty string and a re-approval would never match.
+///
 /// Sorted by repo_id so the hash never depends on map iteration order.
-pub fn compute_approved_set_hash(overrides: &Overrides) -> String {
+pub fn compute_approved_set_hash_with(
+    overrides: &Overrides,
+    published_text_override: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut entries: Vec<(String, String)> = overrides
         .projects
         .iter()
         .filter(|(_, decision)| decision.decision == Decision::Approved)
         .map(|(repo_id, decision)| {
-            let published = decision.overview.as_deref().unwrap_or_default();
-            (repo_id.clone(), crate::export::compute_text_hash(published))
+            // An empty override counts as absent, matching export's published
+            // text rule, so an override cleared to "" falls back to the draft.
+            let published = decision
+                .overview
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| published_text_override(repo_id))
+                .unwrap_or_default();
+            (
+                repo_id.clone(),
+                crate::export::compute_text_hash(&published),
+            )
         })
         .collect();
     entries.sort();
@@ -368,6 +394,50 @@ pub fn compute_approved_set_hash(overrides: &Overrides) -> String {
         hasher.update(b"\n");
     }
     format!("{:x}", hasher.finalize())
+}
+
+/// SHA-256 over the sorted approved repo ids and their current published texts,
+/// with no draft lookup: a project with no override contributes the hash of the
+/// empty string. Production callers have the draft and must use
+/// [`approved_set_hash_for_draft`]; this form exists for tests that want to
+/// check the hash directly against overrides alone.
+#[cfg(test)]
+pub fn compute_approved_set_hash(overrides: &Overrides) -> String {
+    compute_approved_set_hash_with(overrides, |_| None)
+}
+
+/// The approved-set hash as the narrative path computes it.
+///
+/// The narrative is written from the *published* texts of the approved active
+/// projects, and a project with no owner override publishes its draft text, so
+/// the draft must supply that text here too. Getting this wrong is exactly what
+/// kept an approved narrative permanently stale (A-048).
+pub fn approved_set_hash_for_draft(overrides: &Overrides, draft: &Draft) -> String {
+    compute_approved_set_hash_with(overrides, |repo_id| {
+        draft
+            .projects
+            .iter()
+            .find(|p| p.repo_id == repo_id)
+            .map(|p| p.overview.clone())
+    })
+}
+
+/// True when there is a narrative to review at all.
+///
+/// The M3 status rule is "pending or stale items remain", and a narrative that
+/// does not exist is not an item: an empty draft and a missing `[narrative]`
+/// table both mean the owner never made one, so `review status` reports a clean
+/// run instead of demanding a review of nothing.
+///
+/// An owner decision of `hidden` counts as existing: being *rejected* is a
+/// decision the owner took, and it must keep the row (and its null export)
+/// visible rather than vanish from the table.
+pub fn narrative_exists(overrides: &Overrides, draft: &Draft) -> bool {
+    overrides.narrative.decision != Decision::Pending
+        || overrides.narrative.approved_hash.is_some()
+        || overrides.narrative.approved_set_hash.is_some()
+        || overrides.narrative.summary.is_some()
+        || !draft.recent_activity.summary.trim().is_empty()
 }
 
 /// Run status command: print the table and report whether anything is pending.
@@ -399,19 +469,22 @@ pub fn run_status_table(
         }
     }
 
-    // Only an existing narrative decision can mark the narrative stale; with no
-    // decision at all the narrative is simply still pending review.
-    let approved_set_hash = compute_approved_set_hash(&overrides);
-    let narrative_decision = narrative_effective_decision(
-        &overrides.narrative,
-        &draft.recent_activity.summary,
-        &approved_set_hash,
-    );
-    if matches!(
-        narrative_decision,
-        Decision::Pending | Decision::Stale | Decision::Hidden
-    ) {
-        pending_or_stale = true;
+    // Only an existing narrative can hold a pending decision: with no narrative
+    // at all (empty draft text, no `[narrative]` keys) there is nothing to
+    // review, so it must not force exit 3.
+    if narrative_exists(&overrides, &draft) {
+        let approved_set_hash = approved_set_hash_for_draft(&overrides, &draft);
+        let narrative_decision = narrative_effective_decision(
+            &overrides.narrative,
+            &draft.recent_activity.summary,
+            &approved_set_hash,
+        );
+        if matches!(
+            narrative_decision,
+            Decision::Pending | Decision::Stale | Decision::Hidden
+        ) {
+            pending_or_stale = true;
+        }
     }
 
     if pending_or_stale {
@@ -504,6 +577,66 @@ mod tests {
             reloaded.projects.get("repo/a").unwrap().decision,
             Decision::Hidden
         );
+    }
+
+    /// Clearing an owned key must remove it from the file, not leave the old
+    /// value behind: a `status = "built"` that survives a toggle-off would
+    /// still read as built on the next run.
+    #[test]
+    fn save_overrides_removes_cleared_owned_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("overrides.toml");
+        std::fs::write(
+            &path,
+            "# comment survives\n[projects.\"repo/a\"]\nai = true\ndecision = \"approved\"\nstatus = \"built\"\ncustom = \"keep me\"\n\n[narrative]\ndecision = \"pending\"\n",
+        )
+        .unwrap();
+
+        let mut overrides = load_overrides(&path).unwrap();
+        // Turning Built off in the interactive loop clears the override.
+        overrides = apply_built_toggle(overrides, "repo/a", false);
+        save_overrides(&overrides, &path).unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("status = \"built\""),
+            "cleared key survived: {saved}"
+        );
+        assert!(
+            saved.contains("# comment survives"),
+            "comment lost: {saved}"
+        );
+        assert!(
+            saved.contains("custom = \"keep me\""),
+            "unknown key lost: {saved}"
+        );
+        assert_eq!(
+            load_overrides(&path).unwrap().projects["repo/a"].status,
+            None
+        );
+    }
+
+    /// The `[narrative]` table is ours too: its keys are written and cleared
+    /// without disturbing anything else in the file.
+    #[test]
+    fn save_overrides_writes_narrative_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("overrides.toml");
+        std::fs::write(&path, "# top\n").unwrap();
+
+        let mut overrides = Overrides::default();
+        overrides = apply_approve(overrides, "repo/a", "One text");
+        let set_hash = compute_approved_set_hash(&overrides);
+        overrides = apply_narrative_approve(overrides, "A summary.", &set_hash);
+        save_overrides(&overrides, &path).unwrap();
+
+        let reloaded = load_overrides(&path).unwrap();
+        assert_eq!(reloaded.narrative.decision, Decision::Approved);
+        assert_eq!(
+            reloaded.narrative.approved_set_hash.as_deref(),
+            Some(set_hash.as_str())
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# top"));
     }
 
     #[test]
@@ -644,12 +777,10 @@ mod tests {
             StatusOutcome::PendingOrStale
         );
 
-        // Approve the published text: clear. The narrative row is a warning in
-        // the table only; with no narrative text there is nothing pending.
+        // Approve the published text and leave the narrative completely untouched:
+        // no `[narrative]` keys, no draft narrative text. That is not a pending
+        // item (the owner never made one), so the run is clear.
         let mut overrides = apply_approve(Overrides::default(), "repo/a", "Text one");
-        overrides.narrative.decision = Decision::Approved;
-        overrides.narrative.approved_hash = Some(crate::export::compute_text_hash(""));
-        overrides.narrative.approved_set_hash = Some(compute_approved_set_hash(&overrides));
         save_overrides(&overrides, &overrides_path).unwrap();
         assert_eq!(
             run_status_table(&report_path, &draft_path, &overrides_path).unwrap(),
@@ -660,6 +791,129 @@ mod tests {
         overrides.projects.get_mut("repo/a").unwrap().approved_hash =
             Some("not-the-hash".to_string());
         save_overrides(&overrides, &overrides_path).unwrap();
+        assert_eq!(
+            run_status_table(&report_path, &draft_path, &overrides_path).unwrap(),
+            StatusOutcome::PendingOrStale
+        );
+    }
+
+    /// A project with no override must never be silently approved (the
+    /// `None => Pending` arm), and the approved-set hash must not treat that
+    /// missing entry as an approved project with an empty text.
+    #[test]
+    fn approved_set_hash_neither_approves_nor_hashes_a_missing_entry() {
+        let p = project("repo/a", "One");
+        let mut overrides = Overrides::default();
+
+        assert_eq!(
+            effective_decision(overrides.projects.get("repo/a"), &p),
+            Decision::Pending
+        );
+        let without_entry = compute_approved_set_hash(&overrides);
+
+        // A hidden project is not approved either.
+        overrides = apply_hide(overrides, "repo/a");
+        assert_eq!(
+            effective_decision(overrides.projects.get("repo/a"), &p),
+            Decision::Hidden
+        );
+        assert_eq!(without_entry, compute_approved_set_hash(&overrides));
+    }
+
+    /// A narrative that the owner never generated is not a pending item.
+    #[test]
+    fn status_is_clear_when_the_only_project_is_approved_and_no_narrative_exists() {
+        let dir = tempdir().unwrap();
+        let report_path = dir.path().join("report.json");
+        let draft_path = dir.path().join("draft.json");
+        let overrides_path = dir.path().join("overrides.toml");
+
+        let draft = Draft {
+            schema_version: 1,
+            enriched_at: chrono::Utc::now(),
+            model: "m".into(),
+            prompt_version: "1".into(),
+            projects: vec![project("repo/a", "Text one")],
+            // No narrative text: M2 never wrote one and the owner never ran
+            // `review narrative`.
+            recent_activity: crate::model::RecentActivity {
+                summary: String::new(),
+                claims: vec![],
+                failure: None,
+            },
+        };
+        std::fs::write(&draft_path, serde_json::to_string(&draft).unwrap()).unwrap();
+
+        let report = ReviewReport {
+            schema_version: 1,
+            generated_at: chrono::Utc::now(),
+            project_reports: vec![ProjectReport {
+                repo_id: "repo/a".to_string(),
+                name: "repo/a".to_string(),
+                checks: vec![],
+                ai_result: None,
+                text_hash: String::new(),
+                review_model: String::new(),
+                prompt_version: "1".into(),
+                timestamp: chrono::Utc::now(),
+            }],
+        };
+        std::fs::write(&report_path, serde_json::to_string(&report).unwrap()).unwrap();
+
+        // Approve the published text and say nothing about the narrative.
+        let overrides = apply_approve(Overrides::default(), "repo/a", "Text one");
+        save_overrides(&overrides, &overrides_path).unwrap();
+
+        assert!(
+            !narrative_exists(&overrides, &draft),
+            "no narrative text and no [narrative] keys: nothing exists to review"
+        );
+        assert_eq!(
+            run_status_table(&report_path, &draft_path, &overrides_path).unwrap(),
+            StatusOutcome::Clear,
+            "a missing narrative must not force exit 3"
+        );
+    }
+
+    /// A narrative that does exist (draft text, no decision yet) is pending.
+    #[test]
+    fn status_is_pending_when_an_unreviewed_narrative_exists() {
+        let dir = tempdir().unwrap();
+        let report_path = dir.path().join("report.json");
+        let draft_path = dir.path().join("draft.json");
+        let overrides_path = dir.path().join("overrides.toml");
+
+        let draft = Draft {
+            schema_version: 1,
+            enriched_at: chrono::Utc::now(),
+            model: "m".into(),
+            prompt_version: "1".into(),
+            projects: vec![project("repo/a", "Text one")],
+            recent_activity: crate::model::RecentActivity {
+                summary: "Worked on Text one.".to_string(),
+                claims: vec![],
+                failure: None,
+            },
+        };
+        std::fs::write(&draft_path, serde_json::to_string(&draft).unwrap()).unwrap();
+        let report = ReviewReport {
+            schema_version: 1,
+            generated_at: chrono::Utc::now(),
+            project_reports: vec![ProjectReport {
+                repo_id: "repo/a".to_string(),
+                name: "repo/a".to_string(),
+                checks: vec![],
+                ai_result: None,
+                text_hash: String::new(),
+                review_model: String::new(),
+                prompt_version: "1".into(),
+                timestamp: chrono::Utc::now(),
+            }],
+        };
+        std::fs::write(&report_path, serde_json::to_string(&report).unwrap()).unwrap();
+        save_overrides(&Overrides::default(), &overrides_path).unwrap();
+
+        assert!(narrative_exists(&Overrides::default(), &draft));
         assert_eq!(
             run_status_table(&report_path, &draft_path, &overrides_path).unwrap(),
             StatusOutcome::PendingOrStale
