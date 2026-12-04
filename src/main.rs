@@ -303,9 +303,9 @@ fn main() -> Result<()> {
             command:
                 Some(ReviewCommands::Run {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     project,
                     no_ai,
                     dry_run,
@@ -316,13 +316,19 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            let outcome = review_checks::run_review(
+            let paths = review_checks::ReviewPaths {
+                draft,
+                facts,
+                overrides,
+            };
+            let outcome = review_checks::run_review_with_paths(
                 &config,
                 no_ai,
                 dry_run,
                 force,
                 allow_same_model,
                 project.as_deref(),
+                &paths,
             )
             .context("Review run failed")?;
             if outcome == review_checks::RunReviewOutcome::ReviewerFailed {
