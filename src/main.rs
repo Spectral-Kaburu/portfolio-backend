@@ -58,23 +58,10 @@ enum Commands {
         #[arg(long)]
         validate: bool,
     },
-    /// List available AI models and probe the chosen one
-    AiModels {
-        /// Path to config file (default: config.toml)
-        #[arg(short, long, default_value = "config.toml")]
-        config: PathBuf,
-        /// Role: enrich or review (default: enrich)
-        #[arg(long, default_value = "enrich")]
-        role: String,
-    },
-    /// Select projects for AI enrichment
-    AiSelect {
-        /// Path to config file (default: config.toml)
-        #[arg(short, long, default_value = "config.toml")]
-        config: PathBuf,
-        /// Path to facts file (default: data/facts.json)
-        #[arg(short, long, default_value = "data/facts.json")]
-        facts: PathBuf,
+    /// Configure AI models and select projects for enrichment
+    Ai {
+        #[command(subcommand)]
+        command: AiCommands,
     },
     /// Enrich projects with AI-generated prose
     Enrich {
@@ -91,18 +78,60 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Run review checks and AI review
-    ReviewRun {
+    /// Review projects, or run a review subcommand
+    Review {
+        #[command(subcommand)]
+        command: Option<ReviewCommands>,
+        /// Path to config file (default: config.toml)
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// Path to review report (default: data/review.report.json)
+        #[arg(short, long, default_value = "data/review.report.json")]
+        report: PathBuf,
+        /// Path to enriched draft (default: data/enriched.draft.json)
+        #[arg(short, long, default_value = "data/enriched.draft.json")]
+        draft: PathBuf,
+        /// Path to overrides file (default: overrides.toml)
+        #[arg(short, long, default_value = "overrides.toml")]
+        overrides: PathBuf,
+        /// Path to facts file (default: data/facts.json)
+        #[arg(short, long, default_value = "data/facts.json")]
+        facts: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum AiCommands {
+    /// List available AI models and probe the chosen one
+    Models {
+        /// Path to config file (default: config.toml)
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// Role: enrich or review (default: enrich)
+        #[arg(long, default_value = "enrich")]
+        role: String,
+    },
+    /// Select projects for AI enrichment
+    Select {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
         /// Path to facts file (default: data/facts.json)
         #[arg(short, long, default_value = "data/facts.json")]
         facts: PathBuf,
-        /// Path to enriched draft (default: data/enriched.draft.json)
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewCommands {
+    /// Run review checks and AI review
+    Run {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        #[arg(short, long, default_value = "data/facts.json")]
+        facts: PathBuf,
         #[arg(short, long, default_value = "data/enriched.draft.json")]
         draft: PathBuf,
-        /// Path to overrides file (default: overrides.toml)
         #[arg(short, long, default_value = "overrides.toml")]
         overrides: PathBuf,
         /// Only review a specific project by name
@@ -121,51 +150,25 @@ enum Commands {
         #[arg(long)]
         allow_same_model: bool,
     },
-    /// Interactive review loop
-    Review {
-        /// Path to config file (default: config.toml)
-        #[arg(short, long, default_value = "config.toml")]
-        config: PathBuf,
-        /// Path to review report (default: data/review.report.json)
-        #[arg(short, long, default_value = "data/review.report.json")]
-        report: PathBuf,
-        /// Path to enriched draft (default: data/enriched.draft.json)
-        #[arg(short, long, default_value = "data/enriched.draft.json")]
-        draft: PathBuf,
-        /// Path to overrides file (default: overrides.toml)
-        #[arg(short, long, default_value = "overrides.toml")]
-        overrides: PathBuf,
-        /// Path to facts file (default: data/facts.json)
-        #[arg(short, long, default_value = "data/facts.json")]
-        facts: PathBuf,
-    },
     /// Show review status table
-    ReviewStatus {
-        /// Path to config file (default: config.toml)
+    Status {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
-        /// Path to review report (default: data/review.report.json)
         #[arg(short, long, default_value = "data/review.report.json")]
         report: PathBuf,
-        /// Path to overrides file (default: overrides.toml)
         #[arg(short, long, default_value = "overrides.toml")]
         overrides: PathBuf,
-        /// Path to enriched draft (default: data/enriched.draft.json)
         #[arg(short, long, default_value = "data/enriched.draft.json")]
         draft: PathBuf,
     },
     /// Generate and review narrative
-    ReviewNarrative {
-        /// Path to config file (default: config.toml)
+    Narrative {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
-        /// Path to facts file (default: data/facts.json)
         #[arg(short, long, default_value = "data/facts.json")]
         facts: PathBuf,
-        /// Path to enriched draft (default: data/enriched.draft.json)
         #[arg(short, long, default_value = "data/enriched.draft.json")]
         draft: PathBuf,
-        /// Path to overrides file (default: overrides.toml)
         #[arg(short, long, default_value = "overrides.toml")]
         overrides: PathBuf,
         /// Dry run: print request body without sending
@@ -176,21 +179,16 @@ enum Commands {
         force: bool,
     },
     /// Export reviewed.json from approved projects
-    ReviewExport {
-        /// Path to config file (default: config.toml)
+    Export {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
-        /// Path to facts file (default: data/facts.json)
         #[arg(short, long, default_value = "data/facts.json")]
         facts: PathBuf,
-        /// Path to enriched draft (default: data/enriched.draft.json)
         #[arg(short, long, default_value = "data/enriched.draft.json")]
         draft: PathBuf,
-        /// Path to overrides file (default: overrides.toml)
         #[arg(short, long, default_value = "overrides.toml")]
         overrides: PathBuf,
-        /// Output path (default: data/reviewed.json)
-        #[arg(short, long, default_value = "data/reviewed.json")]
+        #[arg(long, default_value = "data/reviewed.json")]
         output: PathBuf,
     },
 }
@@ -233,7 +231,9 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::AiModels { config, role } => {
+        Commands::Ai {
+            command: AiCommands::Models { config, role },
+        } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
             if role == "review" {
@@ -241,10 +241,12 @@ fn main() -> Result<()> {
             } else if role == "enrich" {
                 enrich::run_ai_models_enrich(&config).context("AI models enrich failed")?;
             } else {
-                println!("Unknown role: {}. Use 'enrich' or 'review'", role);
+                anyhow::bail!("Unknown role: {}. Use 'enrich' or 'review'", role);
             }
         }
-        Commands::AiSelect { config, facts, .. } => {
+        Commands::Ai {
+            command: AiCommands::Select { config, facts },
+        } => {
             let _config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
 
@@ -285,30 +287,32 @@ fn main() -> Result<()> {
         }
         Commands::Enrich {
             config,
-            facts: _,
+            facts,
             dry_run,
             force,
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
             if dry_run {
-                enrich::dry_run(std::path::Path::new("data/facts.json"), &config)
-                    .context("Dry run failed")?;
+                enrich::dry_run(&facts, &config).context("Dry run failed")?;
             } else {
-                enrich::enrich(std::path::Path::new("data/facts.json"), &config, force)
-                    .context("Enrichment failed")?;
+                enrich::enrich(&facts, &config, force).context("Enrichment failed")?;
             }
         }
-        Commands::ReviewRun {
-            config,
-            facts: _,
-            draft: _,
-            overrides: _,
-            project,
-            no_ai,
-            dry_run,
-            force,
-            allow_same_model,
+        Commands::Review {
+            command:
+                Some(ReviewCommands::Run {
+                    config,
+                    facts: _,
+                    draft: _,
+                    overrides: _,
+                    project,
+                    no_ai,
+                    dry_run,
+                    force,
+                    allow_same_model,
+                }),
+            ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
@@ -329,6 +333,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Review {
+            command: None,
             config,
             report,
             draft,
@@ -387,11 +392,15 @@ fn main() -> Result<()> {
             decisions::save_overrides(&overrides_state, &overrides)
                 .with_context(|| format!("Failed to save overrides to {}", overrides.display()))?;
         }
-        Commands::ReviewStatus {
-            config: _,
-            report,
-            overrides,
-            draft,
+        Commands::Review {
+            command:
+                Some(ReviewCommands::Status {
+                    config: _,
+                    report,
+                    overrides,
+                    draft,
+                }),
+            ..
         } => {
             let outcome = decisions::run_status_table(&report, &draft, &overrides)
                 .context("Review status failed")?;
@@ -401,13 +410,17 @@ fn main() -> Result<()> {
                 std::process::exit(3);
             }
         }
-        Commands::ReviewNarrative {
-            config,
-            facts: _,
-            draft: _,
-            overrides: _,
-            dry_run,
-            force: _,
+        Commands::Review {
+            command:
+                Some(ReviewCommands::Narrative {
+                    config,
+                    facts: _,
+                    draft: _,
+                    overrides: _,
+                    dry_run,
+                    force: _,
+                }),
+            ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
@@ -417,12 +430,16 @@ fn main() -> Result<()> {
             narrative::run_narrative_review(&config.review, dry_run)
                 .context("Narrative review failed")?;
         }
-        Commands::ReviewExport {
-            config,
-            facts: _,
-            draft: _,
-            overrides: _,
-            output,
+        Commands::Review {
+            command:
+                Some(ReviewCommands::Export {
+                    config,
+                    facts: _,
+                    draft: _,
+                    overrides: _,
+                    output,
+                }),
+            ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
