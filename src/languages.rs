@@ -180,3 +180,102 @@ pub fn detect_languages(repo_path: &Path, tracked_files: &[String]) -> Result<Ve
 
     Ok(languages)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// A repo where the unknown-extension file is by far the largest. If an
+    /// unmapped extension mapped to a name outside the digest's exclusion
+    /// set (an earlier round mapped it to `"Unknown"`), its bytes would top
+    /// the language mix and renormalize the shares away from the real code.
+    #[test]
+    fn test_unknown_extension_is_reported_as_other() {
+        let dir = tempdir().unwrap().path().join("pe-languages-unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.weirdext"), "x".repeat(10_000)).unwrap();
+        std::fs::write(dir.join("b.rs"), "x".repeat(10)).unwrap();
+
+        let langs =
+            detect_languages(&dir, &["a.weirdext".to_string(), "b.rs".to_string()]).unwrap();
+
+        // The unknown extension never takes a language name of its own.
+        assert!(
+            !langs.iter().any(|l| l.name != "Other" && l.name != "Rust"),
+            "only Rust and Other are expected, got {:?}",
+            langs.iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+        );
+
+        // Rust is still present and correctly sized, so real code is kept.
+        let rust = langs.iter().find(|l| l.name == "Rust").expect("Rust kept");
+        assert_eq!(rust.bytes, 10);
+
+        // "Other" is in digest.rs's EXCLUDED_LANGUAGES, so it can never reach
+        // the AI-visible top-three or the renormalized shares.
+        let other = langs
+            .iter()
+            .find(|l| l.name == "Other")
+            .expect("Other kept");
+        assert_eq!(other.bytes, 10_000);
+        // Shares are of the raw total here; digest.rs does the renormalising.
+        let total: u64 = langs.iter().map(|l| l.bytes).sum();
+        assert!((other.share - other.bytes as f64 / total as f64).abs() < 1e-12);
+    }
+
+    /// A file with no extension at all (e.g. a Makefile or Dockerfile without
+    /// a dot) must not be dropped silently nor mislabelled.
+    #[test]
+    fn test_extensionless_file_maps_to_other() {
+        let dir = tempdir().unwrap().path().join("pe-languages-noext");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("LICENSE"), "x".repeat(100)).unwrap();
+
+        let langs = detect_languages(&dir, &["LICENSE".to_string()]).unwrap();
+        assert_eq!(langs.len(), 1);
+        assert_eq!(langs[0].name, "Other");
+    }
+
+    /// Excluded-but-known languages (Markdown, JSON, TOML) must keep their
+    /// real names here — `digest.rs` decides what the AI may see; this module
+    /// only reports what is on disk.
+    #[test]
+    fn test_known_languages_keep_their_names() {
+        let dir = tempdir().unwrap().path().join("pe-languages-known");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.rs", "b.md", "c.json", "d.py"] {
+            std::fs::write(dir.join(f), "x".repeat(10)).unwrap();
+        }
+
+        let langs = detect_languages(
+            &dir,
+            &[
+                "a.rs".to_string(),
+                "b.md".to_string(),
+                "c.json".to_string(),
+                "d.py".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let names: Vec<&str> = langs.iter().map(|l| l.name.as_str()).collect();
+        // All four files are the same size, so the sort is by bytes and equal
+        // bytes keep whatever order HashMap iteration produced: assert the
+        // set of names, not their order.
+        for expected in ["Rust", "Python", "Markdown", "JSON"] {
+            assert!(names.contains(&expected), "{} should be reported", expected);
+        }
+    }
+
+    /// An empty repo (no tracked files) yields no languages, not a panic on a
+    /// zero-byte division.
+    #[test]
+    fn test_no_files_yields_no_languages() {
+        let dir = tempdir().unwrap();
+        let langs = detect_languages(dir.path(), &[]).unwrap();
+        assert!(langs.is_empty());
+    }
+}
