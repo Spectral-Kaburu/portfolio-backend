@@ -12,7 +12,6 @@ use anyhow::Context;
 use chrono::Utc;
 use regex::Regex;
 use std::collections::HashSet;
-use std::path::Path;
 
 /// Compile `term` into a case-insensitive whole-word pattern.
 ///
@@ -599,51 +598,6 @@ pub struct ReviewPaths {
     pub overrides: std::path::PathBuf,
 }
 
-impl ReviewPaths {
-    /// The default layout: everything under the current working directory.
-    ///
-    /// Kept for callers that construct the paths from a cwd rather than from
-    /// clap-parsed flags; the CLI passes its own, so `default_in` is not called
-    /// from `main` today.
-    #[allow(dead_code)]
-    pub fn default_in(cwd: &Path) -> Self {
-        Self {
-            draft: cwd.join("data/enriched.draft.json"),
-            facts: cwd.join("data/facts.json"),
-            overrides: cwd.join("overrides.toml"),
-        }
-    }
-}
-
-/// Run review checks on all projects in a draft, using the default paths.
-///
-/// This is the original public API. It delegates to
-/// [`run_review_with_paths`] with the default layout (`data/` under the
-/// current working directory), so callers that do not care where the files
-/// live keep the signature they already had. Callers that need to point the
-/// run at a specific draft, facts or overrides file — the CLI's `--draft`,
-/// `--facts` and `--overrides` flags — use `run_review_with_paths`.
-pub fn run_review(
-    full_config: &crate::config::Config,
-    no_ai: bool,
-    dry_run: bool,
-    force: bool,
-    allow_same_model: bool,
-    project_filter: Option<&str>,
-) -> anyhow::Result<RunReviewOutcome> {
-    let cwd =
-        std::env::current_dir().context("Failed to determine the current working directory")?;
-    run_review_with_paths(
-        full_config,
-        no_ai,
-        dry_run,
-        force,
-        allow_same_model,
-        project_filter,
-        &ReviewPaths::default_in(&cwd),
-    )
-}
-
 /// Run review checks on all projects in a draft, reading and writing explicit
 /// paths.
 ///
@@ -1164,27 +1118,15 @@ mod tests {
         }
     }
 
-    /// Serialises tests that change the process-wide working directory.
-    ///
-    /// RUST NOTE: cargo runs tests in threads inside one process, and
-    /// `set_current_dir` mutates the whole process, not just this thread. Two
-    /// such tests running at once would race on the CWD and read each other's
-    /// `data/` directory. A static mutex makes them run one at a time, which is
-    /// the same guarantee `cargo test -- --test-threads=1` would give, without
-    /// forcing the rest of the suite serial.
-    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A temp workspace holding `data/enriched.draft.json` (and optionally
     /// `data/facts.json`), returning the directory so the caller can inspect
     /// what the run wrote.
     pub(crate) struct TempWorkspace {
         pub(crate) dir: tempfile::TempDir,
-        _guard: Option<std::sync::MutexGuard<'static, ()>>,
     }
 
     impl TempWorkspace {
         pub(crate) fn new(draft: &Draft, facts: Option<&crate::facts::Facts>) -> Self {
-            let guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("data")).unwrap();
             let draft_path = dir.path().join("data/enriched.draft.json");
@@ -1196,10 +1138,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            Self {
-                dir,
-                _guard: Some(guard),
-            }
+            Self { dir }
         }
 
         pub(crate) fn paths(&self) -> ReviewPaths {
@@ -1264,30 +1203,6 @@ mod tests {
         );
         assert!(message.contains("Alpha"), "error lists Alpha: {}", message);
         assert!(message.contains("Beta"), "error lists Beta: {}", message);
-    }
-
-    #[test]
-    fn the_default_path_wrapper_resolves_the_working_directory() {
-        // The original 6-argument API must keep working: it resolves the
-        // default layout from the cwd, so a directory with no draft in it
-        // produces the missing-draft error naming that default path.
-        let config = crate::config::Config::default();
-        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let original = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-        let result = run_review(&config, true, false, false, false, None);
-        let restore = std::env::set_current_dir(&original);
-        if let Err(e) = restore {
-            eprintln!("warning: could not restore the working directory: {}", e);
-        }
-
-        let error = result.unwrap_err().to_string();
-        assert!(
-            error.contains("data/enriched.draft.json"),
-            "the wrapper resolves the default draft path: {}",
-            error
-        );
     }
 
     #[test]
