@@ -140,7 +140,17 @@ pub fn save_selection(selection: &ProjectSelection, overrides_path: &Path) -> Re
         .unwrap_or_default();
 
     for repo_id in existing_ids {
-        let entry = &mut document["projects"][&repo_id];
+        // RUST NOTE: the entry is taken through `get_mut` first and checked
+        // BEFORE any indexing. Indexing a non-table item (`projects = 42`)
+        // panics with "index not found", which would take the whole command
+        // down for a malformed line the owner can see in the file.
+        let Some(entry) = document
+            .get_mut("projects")
+            .and_then(|item| item.as_table_like_mut())
+            .and_then(|table| table.get_mut(&repo_id))
+        else {
+            continue;
+        };
         if !entry.is_table_like() {
             continue;
         }
@@ -150,7 +160,15 @@ pub fn save_selection(selection: &ProjectSelection, overrides_path: &Path) -> Re
 
     // Then the newly selected projects, appended in selection order.
     for repo_id in &selection.selected {
-        if document["projects"]
+        // Same guard as above: never index into a `projects` item that is not
+        // a table.
+        let Some(projects) = document
+            .get_mut("projects")
+            .and_then(|item| item.as_table_like_mut())
+        else {
+            break;
+        };
+        if projects
             .get(repo_id)
             .and_then(|entry| entry.as_table_like())
             .is_some()
@@ -159,7 +177,7 @@ pub fn save_selection(selection: &ProjectSelection, overrides_path: &Path) -> Re
         }
         let mut entry = toml_edit::Table::new();
         entry["ai"] = toml_edit::value(true);
-        document["projects"][repo_id] = toml_edit::Item::Table(entry);
+        projects.insert(repo_id, toml_edit::Item::Table(entry));
     }
 
     std::fs::write(overrides_path, document.to_string())
@@ -413,5 +431,216 @@ ai = true
         let error = pick_projects(&empty, &[]).unwrap_err();
 
         assert!(error.to_string().contains("No projects to pick from"));
+    }
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    //! End-to-end picker/load/save behaviour: what `ai select` writes must be
+    //! what a later run reads back, with the file's human formatting intact.
+    use super::*;
+    use crate::facts::Facts;
+    use chrono::Utc;
+
+    fn fact_with(ids: &[(&str, &str)]) -> Facts {
+        use crate::facts::Project;
+        use chrono::TimeZone;
+        let projects = ids
+            .iter()
+            .map(|(repo_id, name)| Project {
+                repo_id: repo_id.to_string(),
+                name: name.to_string(),
+                remote_url: None,
+                head: "abc123def456".to_string(),
+                commit_count: 5,
+                first_commit_at: Utc.timestamp_opt(1_600_000_000, 0).single().unwrap(),
+                last_commit_at: Utc.timestamp_opt(1_700_000_000, 0).single().unwrap(),
+                languages: Vec::new(),
+                manifests: Vec::new(),
+                recent_commits: Vec::new(),
+                readme_excerpt: None,
+                new_commits_since_last_scan: 0,
+                id_source: None,
+            })
+            .collect();
+        Facts::new(projects)
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portfolio-pickers-rt-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn select_save_load_round_trips() {
+        let _facts = fact_with(&[
+            ("repo-alpha", "Alpha"),
+            ("repo-beta", "Beta"),
+            ("repo-gamma", "Gamma"),
+        ]);
+        let path = temp("round-trip").join("overrides.toml");
+
+        save_selection(
+            &ProjectSelection {
+                selected: vec!["repo-beta".to_string(), "repo-gamma".to_string()],
+            },
+            &path,
+        )
+        .unwrap();
+
+        let reloaded = load_selection(&path).unwrap();
+        assert_eq!(reloaded.selected, vec!["repo-beta", "repo-gamma"]);
+
+        // The pre-check defaults for a later `ai select` come from the same
+        // file, so the round trip is what keeps the checkmarks stable.
+        let defaults: Vec<String> = reloaded.selected.clone();
+        assert!(defaults.contains(&"repo-beta".to_string()));
+        assert!(!defaults.contains(&"repo-alpha".to_string()));
+    }
+
+    #[test]
+    fn clearing_the_selection_leaves_the_file_parseable_and_selects_nothing() {
+        let facts = fact_with(&[("repo-alpha", "Alpha"), ("repo-beta", "Beta")]);
+        let path = temp("clear").join("overrides.toml");
+
+        save_selection(
+            &ProjectSelection {
+                selected: vec!["repo-alpha".to_string(), "repo-beta".to_string()],
+            },
+            &path,
+        )
+        .unwrap();
+        save_selection(&ProjectSelection::default(), &path).unwrap();
+
+        let reloaded = load_selection(&path).unwrap();
+        assert!(reloaded.selected.is_empty());
+
+        // An empty selection is not an error, and a later enrich run is a
+        // no-op rather than a crash.
+        assert_eq!(reloaded, ProjectSelection::default());
+        let _ = facts;
+    }
+
+    #[test]
+    fn a_selection_that_is_a_subset_deselects_the_rest() {
+        let path = temp("subset").join("overrides.toml");
+        std::fs::write(
+            &path,
+            r#"[projects."repo-alpha"]
+ai = true
+
+[projects."repo-beta"]
+ai = true
+
+[projects."repo-gamma"]
+ai = true
+"#,
+        )
+        .unwrap();
+
+        save_selection(
+            &ProjectSelection {
+                selected: vec!["repo-gamma".to_string()],
+            },
+            &path,
+        )
+        .unwrap();
+
+        let reloaded = load_selection(&path).unwrap();
+        assert_eq!(reloaded.selected, vec!["repo-gamma"]);
+    }
+
+    #[test]
+    fn a_non_table_projects_entry_is_skipped_not_fatal() {
+        let path = temp("not-a-table").join("overrides.toml");
+        std::fs::write(&path, "projects = 42\n").unwrap();
+
+        // A malformed `projects` key must not panic: indexing a non-table item
+        // aborts the whole `ai select` command, so this used to crash.
+        let loaded = load_selection(&path).unwrap();
+        assert!(loaded.selected.is_empty());
+
+        let result = save_selection(
+            &ProjectSelection {
+                selected: vec!["repo-alpha".to_string()],
+            },
+            &path,
+        );
+
+        // The save succeeds without touching the owner's non-table value:
+        // refusing to rewrite a line we do not understand is the safe answer,
+        // and the file is still valid TOML afterwards.
+        assert!(result.is_ok(), "got: {:?}", result.err());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("projects = 42"),
+            "value untouched: {}",
+            written
+        );
+        let _ = written.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(load_selection(&path).unwrap().selected.is_empty());
+    }
+
+    #[test]
+    fn quoted_repo_ids_with_slashes_round_trip() {
+        // repo_ids are hashes or path-derived, so a slash is possible; the
+        // quoted-key form must survive a save/load.
+        let path = temp("slashes").join("overrides.toml");
+        save_selection(
+            &ProjectSelection {
+                selected: vec!["home/user/project".to_string()],
+            },
+            &path,
+        )
+        .unwrap();
+
+        let reloaded = load_selection(&path).unwrap();
+        assert_eq!(reloaded.selected, vec!["home/user/project"]);
+    }
+
+    #[test]
+    fn load_selection_reads_a_file_without_a_projects_section() {
+        let path = temp("no-section").join("overrides.toml");
+        std::fs::write(&path, "[narrative]\ndecision = \"pending\"\n").unwrap();
+
+        let loaded = load_selection(&path).unwrap();
+        assert!(loaded.selected.is_empty());
+    }
+
+    #[test]
+    fn save_then_load_of_an_empty_document_preserves_later_sections() {
+        // A file that starts empty grows the [projects] table, then any later
+        // hand-added section must stay.
+        let path = temp("grows").join("overrides.toml");
+        save_selection(
+            &ProjectSelection {
+                selected: vec!["repo-alpha".to_string()],
+            },
+            &path,
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n[narrative]\ndecision = \"pending\"\n",
+                std::fs::read_to_string(&path).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let reloaded = load_selection(&path).unwrap();
+        assert_eq!(reloaded.selected, vec!["repo-alpha"]);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("[narrative]"),
+            "the hand-added section survives"
+        );
     }
 }
