@@ -17,6 +17,7 @@ pub mod digest;
 pub mod enrich;
 pub mod export;
 pub mod model;
+pub mod narrative;
 pub mod pickers;
 pub mod redact;
 pub mod review_ai;
