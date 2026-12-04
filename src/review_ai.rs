@@ -7,12 +7,6 @@ use crate::model::{AiReviewResult, ReviewCheck, Verdict};
 use anyhow::{Context, Result};
 use std::path::Path;
 
-/// Default path of the file `ai models --role review` writes to.
-///
-/// The CLI owns `--config`; this command's contract is `(&Config)` so it keeps
-/// the default path it was given and documents it here.
-const DEFAULT_CONFIG_PATH: &str = "config.toml";
-
 /// Run AI models command for review role.
 ///
 /// Lists the models the configured endpoint offers, lets the owner pick one,
@@ -22,7 +16,7 @@ const DEFAULT_CONFIG_PATH: &str = "config.toml";
 /// The save is format-preserving (`toml_edit`), so comments, key order and
 /// every other key in the file survive. A failed probe writes nothing: a
 /// reviewer model that cannot answer is worse than an unset one.
-pub fn run_ai_models_review(config: &crate::config::Config) -> Result<()> {
+pub fn run_ai_models_review(config: &crate::config::Config, config_path: &Path) -> Result<()> {
     let client = HttpChatClient::new(&config.ai)?;
 
     // Use the sync version for CLI commands
@@ -62,22 +56,6 @@ pub fn run_ai_models_review(config: &crate::config::Config) -> Result<()> {
 
     println!("\nProbing model: {}", chosen);
     let model = probe_model(&client, chosen)?;
-
-    let path = Path::new(DEFAULT_CONFIG_PATH);
-    if path.exists() {
-        save_review_model(path, chosen)?;
-        println!(
-            "Saved review model '{}' to {} ([review] model)",
-            chosen,
-            path.display()
-        );
-    } else {
-        println!(
-            "No {} in this directory; nothing saved. Reviewer model: {}",
-            DEFAULT_CONFIG_PATH, chosen
-        );
-    }
-
     println!("Probe: {}", if model { "ok" } else { "no answer" });
 
     if !model {
@@ -86,6 +64,13 @@ pub fn run_ai_models_review(config: &crate::config::Config) -> Result<()> {
             chosen
         );
     }
+
+    save_review_model(config_path, chosen)?;
+    println!(
+        "Saved review model '{}' to {} ([review] model)",
+        chosen,
+        config_path.display()
+    );
 
     Ok(())
 }
