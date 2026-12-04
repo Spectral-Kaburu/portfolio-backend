@@ -4,7 +4,7 @@ use crate::config::ReviewConfig;
 use crate::model::{Decision, ProjectReport, ReviewReport};
 use crate::review_checks;
 use anyhow::{Context, Result};
-use dialoguer::{Confirm, Input};
+use dialoguer::{Confirm, Input, Select};
 use std::path::Path;
 
 /// Counter making temp edit-file names unique within one process.
@@ -228,6 +228,102 @@ pub fn run_interactive_loop(
     )
 }
 
+/// The actions the interactive loop offers (M3: "Clickable actions: Approve,
+/// Approve with suggestion, Edit, Hide, Skip, Quit").
+///
+/// RUST NOTE: the menu is a list of these values rather than integers, so the
+/// terminal layer paints the labels and the handler matches on meaning. An
+/// off-by-one in a numeric prompt can silently approve a project the owner
+/// asked to hide; matching on a variant cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAction {
+    Approve,
+    ApproveWithSuggestion,
+    Edit,
+    Hide,
+    Skip,
+    Quit,
+}
+
+impl ProjectAction {
+    /// The label the owner sees in the clickable menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjectAction::Approve => "Approve",
+            ProjectAction::ApproveWithSuggestion => "Approve with suggestion",
+            ProjectAction::Edit => "Edit overview",
+            ProjectAction::Hide => "Hide",
+            ProjectAction::Skip => "Skip",
+            ProjectAction::Quit => "Quit",
+        }
+    }
+}
+
+/// The narrative loop's actions, in menu order (M3: "let the owner approve,
+/// edit or reject it").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrativeMenuAction {
+    Approve,
+    ApproveWithSuggestion,
+    Edit,
+    Reject,
+    Quit,
+}
+
+impl NarrativeMenuAction {
+    /// The label the owner sees in the clickable menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            NarrativeMenuAction::Approve => "Approve",
+            NarrativeMenuAction::ApproveWithSuggestion => "Approve with suggestion",
+            NarrativeMenuAction::Edit => "Edit narrative",
+            NarrativeMenuAction::Reject => "Reject (hide the narrative)",
+            NarrativeMenuAction::Quit => "Quit",
+        }
+    }
+}
+
+/// The narrative actions offered, omitting the approval entries while errors
+/// block them.
+pub fn narrative_action_menu(has_suggestion: bool, blocked: bool) -> Vec<NarrativeMenuAction> {
+    let mut actions = Vec::new();
+    if !blocked {
+        actions.push(NarrativeMenuAction::Approve);
+        if has_suggestion {
+            actions.push(NarrativeMenuAction::ApproveWithSuggestion);
+        }
+    }
+    actions.push(NarrativeMenuAction::Edit);
+    actions.push(NarrativeMenuAction::Reject);
+    actions.push(NarrativeMenuAction::Quit);
+    actions
+}
+
+/// The actions offered for this project, in menu order.
+///
+/// Pure, so the mapping from report state to menu content is testable without a
+/// terminal:
+/// - `approve_with_suggestion` needs an accepted suggestion to exist;
+/// - both approval actions are *omitted*, not greyed out, when the report has
+///   error-level checks, because errors block approval and cannot be
+///   overridden, so offering them would only invite a refusal;
+/// - Edit, Hide, Skip and Quit are always available (though never editing the
+///   checks away silently: the edit is re-checked before it is saved).
+pub fn action_menu(has_suggestion: bool, has_blocking_errors: bool) -> Vec<ProjectAction> {
+    let mut actions = Vec::new();
+    if !has_blocking_errors {
+        actions.push(ProjectAction::Approve);
+        if has_suggestion {
+            actions.push(ProjectAction::ApproveWithSuggestion);
+        }
+    }
+    actions.push(ProjectAction::Edit);
+    actions.push(ProjectAction::Hide);
+    actions.push(ProjectAction::Skip);
+    actions.push(ProjectAction::Quit);
+    actions
+}
+
 /// Run the interactive review loop.
 ///
 /// The overrides path is passed in rather than hardcoded so the loop is testable
@@ -342,35 +438,37 @@ pub fn run_interactive_loop_with_path(
             .iter()
             .any(|c| c.severity == crate::model::Severity::Error);
 
-        // Interactive actions
+        // Clickable actions (M3): a `Select` menu rather than a numbered prompt, so a
+        // mistyped number cannot approve or hide the wrong project.
+        let has_suggestion = project_report
+            .ai_result
+            .as_ref()
+            .and_then(|r| r.suggested_overview.clone())
+            .is_some();
+        let menu = action_menu(has_suggestion, has_blocking_errors);
+        if has_blocking_errors {
+            println!(
+                "\n(approval blocked: {} error-level check(s) - use Edit, or Hide/Skip)",
+                project_report
+                    .checks
+                    .iter()
+                    .filter(|c| c.severity == crate::model::Severity::Error)
+                    .count()
+            );
+        }
+
         loop {
-            println!("\nActions:");
-            println!("  1) Approve");
-            if project_report.ai_result.is_some() && !has_blocking_errors {
-                println!("  2) Approve with suggestion");
-            }
-            if has_blocking_errors {
-                println!(
-                    "  (approval blocked: {} error-level check(s) - use Edit, or Hide/Skip)",
-                    project_report
-                        .checks
-                        .iter()
-                        .filter(|c| c.severity == crate::model::Severity::Error)
-                        .count()
-                );
-            }
-            println!("  3) Edit overview");
-            println!("  4) Hide");
-            println!("  5) Skip");
-            println!("  6) Quit");
+            let labels: Vec<&str> = menu.iter().map(|a| a.label()).collect();
+            let choice = Select::new()
+                .with_prompt("Choose an action")
+                .items(&labels)
+                .default(0)
+                .interact()
+                .context("Failed to read the action choice")?;
+            let action = menu[choice];
 
-            let choice: usize = Input::new()
-                .with_prompt("Choose action (1-6)")
-                .default(5)
-                .interact_text()?;
-
-            match choice {
-                1 => {
+            match action {
+                ProjectAction::Approve => {
                     // Errors block approval until the text is edited. Re-check
                     // against the live published text, not the report snapshot:
                     // an edit saved earlier in this session may have cleared it.
@@ -400,7 +498,7 @@ pub fn run_interactive_loop_with_path(
                     ask_toggles(overrides, &project.repo_id)?;
                     break;
                 }
-                2 => {
+                ProjectAction::ApproveWithSuggestion => {
                     // Get suggestion if available
                     let suggestion_opt = project_report
                         .ai_result
@@ -437,7 +535,7 @@ pub fn run_interactive_loop_with_path(
                     }
                     println!("No suggestion available");
                 }
-                3 => {
+                ProjectAction::Edit => {
                     // Edit overview
                     let current = published_text_of(overrides, project).to_string();
 
@@ -471,22 +569,19 @@ pub fn run_interactive_loop_with_path(
                         }
                     }
                 }
-                4 => {
+                ProjectAction::Hide => {
                     *overrides = crate::decisions::apply_hide(overrides.clone(), &project.repo_id);
                     println!("Hidden!");
                     break;
                 }
-                5 => {
+                ProjectAction::Skip => {
                     // Skip - no change
                     println!("Skipped");
                     break;
                 }
-                6 => {
+                ProjectAction::Quit => {
                     println!("Quitting...");
                     return Ok(());
-                }
-                _ => {
-                    println!("Invalid choice");
                 }
             }
         }
@@ -538,24 +633,26 @@ pub fn run_narrative_loop(
         .iter()
         .any(|c| c.severity == crate::model::Severity::Error);
 
+    // Clickable actions for the narrative, same reasoning as the project loop:
+    // a menu of variants, not a numbered prompt, and no approval entry at all
+    // while errors block it.
+    let menu = narrative_action_menu(suggestion.is_some(), blocked);
+    if let Some(s) = suggestion {
+        println!("Suggestion: {}", s);
+    }
+
     loop {
-        println!("\nActions:");
-        println!("  1) Approve");
-        if let Some(s) = suggestion {
-            println!("  2) Approve with suggestion");
-            println!("     suggestion: {}", s);
-        }
-        println!("  3) Edit narrative");
-        println!("  4) Reject (hide the narrative)");
-        println!("  5) Quit");
+        let labels: Vec<&str> = menu.iter().map(|a| a.label()).collect();
+        let choice = Select::new()
+            .with_prompt("Choose an action")
+            .items(&labels)
+            .default(0)
+            .interact()
+            .context("Failed to read the action choice")?;
+        let action = menu[choice];
 
-        let choice: usize = Input::new()
-            .with_prompt("Choose action (1-5)")
-            .default(5)
-            .interact_text()?;
-
-        match choice {
-            1 => {
+        match action {
+            NarrativeMenuAction::Approve => {
                 if blocked {
                     println!("Refused: this narrative still has error-level checks.");
                     println!("Edit the text first; errors cannot be overridden.");
@@ -571,7 +668,7 @@ pub fn run_narrative_loop(
                 println!("Narrative approved!");
                 return Ok(Some(decision));
             }
-            2 => {
+            NarrativeMenuAction::ApproveWithSuggestion => {
                 let Some(suggestion_text) = suggestion else {
                     println!("No suggestion available");
                     continue;
@@ -601,7 +698,7 @@ pub fn run_narrative_loop(
                 println!("Narrative approved with suggestion!");
                 return Ok(Some(decision));
             }
-            3 => {
+            NarrativeMenuAction::Edit => {
                 let edited = edit_overview(published_text)?;
                 let edited_checks = crate::narrative::check_narrative_text(&edited, config);
                 if crate::narrative::has_blocking_errors(&edited_checks) {
@@ -621,7 +718,7 @@ pub fn run_narrative_loop(
                 println!("Narrative updated!");
                 return Ok(Some(decision));
             }
-            4 => {
+            NarrativeMenuAction::Reject => {
                 let decision = crate::narrative::apply_narrative_action(
                     current.clone(),
                     crate::narrative::NarrativeAction::Reject,
@@ -632,12 +729,9 @@ pub fn run_narrative_loop(
                 println!("Narrative rejected.");
                 return Ok(Some(decision));
             }
-            5 => {
+            NarrativeMenuAction::Quit => {
                 println!("Quitting without a narrative decision.");
                 return Ok(None);
-            }
-            _ => {
-                println!("Invalid choice");
             }
         }
     }
@@ -932,5 +1026,92 @@ mod tests {
         ));
         let label = narrative_row_label(&decided, &with_text);
         assert_eq!(label, ("Approved".to_string(), false));
+    }
+
+    /// A clean project with a suggestion offers both approvals.
+    #[test]
+    fn clean_project_menu_offers_all_actions() {
+        let menu = action_menu(true, false);
+        assert_eq!(
+            menu,
+            vec![
+                ProjectAction::Approve,
+                ProjectAction::ApproveWithSuggestion,
+                ProjectAction::Edit,
+                ProjectAction::Hide,
+                ProjectAction::Skip,
+                ProjectAction::Quit,
+            ]
+        );
+    }
+
+    /// With no suggestion there is nothing to approve with, so the entry is
+    /// absent rather than offered and then refused.
+    #[test]
+    fn menu_without_suggestion_omits_that_entry() {
+        let menu = action_menu(false, false);
+        assert!(!menu.contains(&ProjectAction::ApproveWithSuggestion));
+        assert!(menu.contains(&ProjectAction::Approve));
+    }
+
+    /// Errors block approval, and the spec says no error is overridable, so the
+    /// approval entries are absent from the menu entirely.
+    #[test]
+    fn blocking_errors_remove_both_approval_entries() {
+        let with_suggestion = action_menu(true, true);
+        let without = action_menu(false, true);
+        assert_eq!(
+            with_suggestion, without,
+            "suggestion is irrelevant when blocked"
+        );
+        for menu in [&with_suggestion, &without] {
+            assert!(!menu.contains(&ProjectAction::Approve));
+            assert!(!menu.contains(&ProjectAction::ApproveWithSuggestion));
+            // The always-available actions stay so the owner is never trapped.
+            assert_eq!(menu[0], ProjectAction::Edit);
+            assert!(menu.contains(&ProjectAction::Hide));
+            assert!(menu.contains(&ProjectAction::Skip));
+            assert_eq!(menu[menu.len() - 1], ProjectAction::Quit);
+        }
+    }
+
+    /// Labels are what the owner reads: each is non-empty and unique so a menu
+    /// can never show two identical rows.
+    #[test]
+    fn project_action_labels_are_unique_and_non_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for action in action_menu(true, false) {
+            let label = action.label();
+            assert!(!label.is_empty());
+            assert!(seen.insert(label), "duplicate label: {}", label);
+        }
+    }
+
+    /// The narrative menu follows the same rules.
+    #[test]
+    fn narrative_menu_matches_blocking_rules() {
+        assert_eq!(
+            narrative_action_menu(true, false),
+            vec![
+                NarrativeMenuAction::Approve,
+                NarrativeMenuAction::ApproveWithSuggestion,
+                NarrativeMenuAction::Edit,
+                NarrativeMenuAction::Reject,
+                NarrativeMenuAction::Quit,
+            ]
+        );
+        let blocked = narrative_action_menu(true, true);
+        assert!(!blocked.contains(&NarrativeMenuAction::Approve));
+        assert!(!blocked.contains(&NarrativeMenuAction::ApproveWithSuggestion));
+        assert!(blocked.contains(&NarrativeMenuAction::Reject));
+        assert_eq!(blocked[blocked.len() - 1], NarrativeMenuAction::Quit);
+    }
+
+    /// Every menu entry has a label, so a `Select` can never render a blank row.
+    #[test]
+    fn narrative_action_labels_are_non_empty() {
+        for action in narrative_action_menu(true, false) {
+            assert!(!action.label().is_empty());
+        }
     }
 }
