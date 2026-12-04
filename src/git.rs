@@ -355,7 +355,7 @@ mod tests {
             &dir,
             &[
                 "log",
-                "--since=1970-01-01",
+                "--since=1970-01-01T00:00:00Z",
                 "--numstat",
                 "--format=%H%x00%s%x00",
             ],
@@ -402,7 +402,7 @@ mod tests {
             &dir,
             &[
                 "log",
-                "--since=1970-01-01",
+                "--since=1970-01-01T00:00:00Z",
                 "--numstat",
                 "--format=%H%x00%s%x00",
             ],
