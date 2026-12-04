@@ -232,14 +232,20 @@ fn main() -> Result<()> {
             }
         }
         Commands::Ai {
-            command: AiCommands::Models { config, role },
+            command:
+                AiCommands::Models {
+                    config: config_path,
+                    role,
+                },
         } => {
-            let config = config::Config::load(&config)
-                .with_context(|| format!("Failed to load config from {}", config.display()))?;
+            let config = config::Config::load(&config_path)
+                .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
             if role == "review" {
-                review_ai::run_ai_models_review(&config).context("AI models review failed")?;
+                review_ai::run_ai_models_review(&config, &config_path)
+                    .context("AI models review failed")?;
             } else if role == "enrich" {
-                enrich::run_ai_models_enrich(&config).context("AI models enrich failed")?;
+                enrich::run_ai_models_enrich(&config, &config_path)
+                    .context("AI models enrich failed")?;
             } else {
                 anyhow::bail!("Unknown role: {}. Use 'enrich' or 'review'", role);
             }
