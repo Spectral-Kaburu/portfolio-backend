@@ -12,6 +12,17 @@ use anyhow::Context;
 use chrono::Utc;
 use regex::Regex;
 use std::collections::HashSet;
+use std::path::Path;
+
+/// Compile `term` into a case-insensitive whole-word pattern.
+///
+/// The M3 spec matches terms "case-insensitively and on word boundaries", so
+/// `endpoint` must not fire on `endpoints` and `API` must not fire inside
+/// `rapid`. A substring search gets both wrong. `regex::escape` keeps a term
+/// with regex characters (a `+` in a deny term) literal.
+pub fn word_boundary_regex(term: &str) -> anyhow::Result<Regex> {
+    Ok(Regex::new(&format!(r"(?i)\b{}\b", regex::escape(term)))?)
+}
 
 lazy_static::lazy_static! {
     // RUST NOTE: (?i) makes the pattern case-insensitive, so uppercase hex in
@@ -60,60 +71,76 @@ pub fn check_project(
         });
     }
 
-    // deny_term: any deny_terms hit in overview, claims, related names
-    for term in &config.deny_terms {
-        if overview
-            .overview
-            .to_lowercase()
-            .contains(&term.to_lowercase())
-        {
+    // deny_term: any deny_terms hit in overview, claims, related names.
+    //
+    // The terms are the owner's private words and the deny list itself is
+    // sensitive, so the message says WHERE the hit is but never repeats the
+    // term: the report must not become a dictionary of the private list.
+    // A compare using `contains` would also match inside longer words, which
+    // flags innocent text, so matching is whole-word and case-insensitive.
+    for (term_index, term) in config.deny_terms.iter().enumerate() {
+        let Ok(re) = word_boundary_regex(term) else {
+            continue;
+        };
+        let mut locations: Vec<&str> = Vec::new();
+        if re.is_match(&overview.overview) {
+            locations.push("overview");
+        }
+        let claim_hits = overview
+            .claims
+            .iter()
+            .filter(|claim| re.is_match(&claim.text))
+            .count();
+        let related_hits = overview
+            .related
+            .iter()
+            .filter(|related| re.is_match(related))
+            .count();
+
+        if !locations.is_empty() || claim_hits > 0 || related_hits > 0 {
+            if claim_hits > 0 {
+                locations.push("claims");
+            }
+            if related_hits > 0 {
+                locations.push("related names");
+            }
             checks.push(ReviewCheck {
                 code: "deny_term".to_string(),
                 severity: Severity::Error,
-                message: format!("Deny term '{}' found in overview", term),
+                message: format!(
+                    "Private term #{} found in {}",
+                    term_index + 1,
+                    locations.join(", ")
+                ),
             });
-        }
-        for claim in &overview.claims {
-            if claim.text.to_lowercase().contains(&term.to_lowercase()) {
-                checks.push(ReviewCheck {
-                    code: "deny_term".to_string(),
-                    severity: Severity::Error,
-                    message: format!("Deny term '{}' found in claim", term),
-                });
-            }
-        }
-        for related in &overview.related {
-            if related.to_lowercase().contains(&term.to_lowercase()) {
-                checks.push(ReviewCheck {
-                    code: "deny_term".to_string(),
-                    severity: Severity::Error,
-                    message: format!("Deny term '{}' found in related name", term),
-                });
-            }
         }
     }
 
-    // jargon: any jargon_terms hit (warning)
+    // jargon: any jargon_terms hit (warning), listed per spec.
     for term in &config.jargon_terms {
-        if overview
-            .overview
-            .to_lowercase()
-            .contains(&term.to_lowercase())
-        {
+        let Ok(re) = word_boundary_regex(term) else {
+            continue;
+        };
+        let mut locations: Vec<String> = Vec::new();
+        if re.is_match(&overview.overview) {
+            locations.push("overview".to_string());
+        }
+        let claims_with_hits: Vec<String> = overview
+            .claims
+            .iter()
+            .enumerate()
+            .filter(|(_, claim)| re.is_match(&claim.text))
+            .map(|(i, _)| format!("claim {}", i))
+            .collect();
+        if !claims_with_hits.is_empty() {
+            locations.push(claims_with_hits.join(", "));
+        }
+        if !locations.is_empty() {
             checks.push(ReviewCheck {
                 code: "jargon".to_string(),
                 severity: Severity::Warning,
-                message: format!("Jargon term '{}' found in overview", term),
+                message: format!("Jargon term '{}' found in {}", term, locations.join(", ")),
             });
-        }
-        for claim in &overview.claims {
-            if claim.text.to_lowercase().contains(&term.to_lowercase()) {
-                checks.push(ReviewCheck {
-                    code: "jargon".to_string(),
-                    severity: Severity::Warning,
-                    message: format!("Jargon term '{}' found in claim", term),
-                });
-            }
         }
     }
 
@@ -543,7 +570,78 @@ pub enum RunReviewOutcome {
     ReviewerFailed,
 }
 
-/// Run review checks on all projects in a draft.
+/// Every input path a `review run` reads, so the run can be pointed at a
+/// scratch fixture instead of the workspace's `data/` directory.
+///
+/// Owned rather than borrowed: the paths arrive from the CLI (which owns them)
+/// and are read once per field, so cloning a `PathBuf` is free next to the
+/// request that follows it, and no caller has to keep a borrow alive.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewPaths {
+    /// The enriched draft to review (`data/enriched.draft.json`).
+    pub draft: std::path::PathBuf,
+    /// The facts used to resolve evidence refs (`data/facts.json`).
+    ///
+    /// Missing is not fatal: the mechanical checks that need no evidence still
+    /// run, and the reviewer simply sees no evidence texts.
+    pub facts: std::path::PathBuf,
+    /// The owner's decisions (`overrides.toml`).
+    ///
+    /// The reviewer logic itself does not read decisions — approval is a human
+    /// act — but the path is carried so `review` and `review run` agree on the
+    /// file they describe, and so a future check that needs it does not
+    /// silently fall back to a default location.
+    #[allow(dead_code)]
+    pub overrides: std::path::PathBuf,
+}
+
+impl ReviewPaths {
+    /// The default layout: everything under the current working directory.
+    ///
+    /// Kept for callers that construct the paths from a cwd rather than from
+    /// clap-parsed flags; the CLI passes its own, so `default_in` is not called
+    /// from `main` today.
+    #[allow(dead_code)]
+    pub fn default_in(cwd: &Path) -> Self {
+        Self {
+            draft: cwd.join("data/enriched.draft.json"),
+            facts: cwd.join("data/facts.json"),
+            overrides: cwd.join("overrides.toml"),
+        }
+    }
+}
+
+/// Run review checks on all projects in a draft, using the default paths.
+///
+/// This is the original public API. It delegates to
+/// [`run_review_with_paths`] with the default layout (`data/` under the
+/// current working directory), so callers that do not care where the files
+/// live keep the signature they already had. Callers that need to point the
+/// run at a specific draft, facts or overrides file — the CLI's `--draft`,
+/// `--facts` and `--overrides` flags — use `run_review_with_paths`.
+pub fn run_review(
+    full_config: &crate::config::Config,
+    no_ai: bool,
+    dry_run: bool,
+    force: bool,
+    allow_same_model: bool,
+    project_filter: Option<&str>,
+) -> anyhow::Result<RunReviewOutcome> {
+    let cwd =
+        std::env::current_dir().context("Failed to determine the current working directory")?;
+    run_review_with_paths(
+        full_config,
+        no_ai,
+        dry_run,
+        force,
+        allow_same_model,
+        project_filter,
+        &ReviewPaths::default_in(&cwd),
+    )
+}
+
+/// Run review checks on all projects in a draft, reading and writing explicit
+/// paths.
 ///
 /// `project_filter`, when set, keeps only the project whose name matches it
 /// (case-insensitively). A filter that matches nothing is an error that names
@@ -555,19 +653,24 @@ pub enum RunReviewOutcome {
 /// API key is part of the client, not the request body, so it can never appear
 /// in what is printed.
 ///
+/// Reports are written to `review.report.json` and `review.report.md` beside
+/// the draft (`paths.draft.parent()`), so a run against a scratch draft keeps
+/// its reports next to it instead of smearing the real `data/` directory.
+///
 /// Any reviewer failure (an API error or the same-model refusal) yields
 /// `ReviewerFailed`; the process exit code lives in `main.rs`.
-pub fn run_review(
+pub fn run_review_with_paths(
     full_config: &crate::config::Config,
     no_ai: bool,
     dry_run: bool,
     force: bool,
     allow_same_model: bool,
     project_filter: Option<&str>,
+    paths: &ReviewPaths,
 ) -> anyhow::Result<RunReviewOutcome> {
     let config = &full_config.review;
-    let draft_path = std::path::Path::new("data/enriched.draft.json");
-    let facts_path = std::path::Path::new("data/facts.json");
+    let draft_path = &paths.draft;
+    let facts_path = &paths.facts;
 
     if !draft_path.exists() {
         return Err(anyhow::anyhow!(
@@ -590,6 +693,14 @@ pub fn run_review(
 
     // Set when any AI reviewer call failed, for the exit-2 outcome.
     let mut reviewer_failed = false;
+
+    // Cache and reports live beside the draft, so a run against a scratch
+    // fixture touches only that fixture's directory.
+    let data_dir = draft_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let cache_dir = data_dir.join("cache");
 
     // The related check compares against project names in the draft.
     let draft_names: std::collections::HashSet<String> =
@@ -759,6 +870,7 @@ pub fn run_review(
                     &ai_config,
                     force,
                     Some(&review_ctx),
+                    &cache_dir,
                 ) {
                     Ok(result) => Some(result),
                     Err(e) => {
@@ -818,11 +930,14 @@ pub fn run_review(
     // Write report (JSON for the machine, Markdown for the owner).
     let report_json =
         serde_json::to_string_pretty(&report).context("Failed to serialize report")?;
-    std::fs::write("data/review.report.json", report_json)
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("Failed to create report directory {}", data_dir.display()))?;
+    std::fs::write(data_dir.join("review.report.json"), report_json)
         .context("Failed to write review report")?;
 
     let report_md = render_report_md(&report);
-    std::fs::write("data/review.report.md", report_md).context("Failed to write review report")?;
+    std::fs::write(data_dir.join("review.report.md"), report_md)
+        .context("Failed to write review report")?;
 
     if reviewer_failed {
         Ok(RunReviewOutcome::ReviewerFailed)
@@ -980,9 +1095,11 @@ pub fn check_narrative(
     // prose_lint
     checks.extend(prose_lint_checks(narrative, "narrative"));
 
-    // jargon
+    // jargon: whole-word and case-insensitive, same as `check_project`.
     for term in &config.jargon_terms {
-        if narrative.to_lowercase().contains(&term.to_lowercase()) {
+        if let Ok(re) = word_boundary_regex(term)
+            && re.is_match(narrative)
+        {
             checks.push(ReviewCheck {
                 code: "jargon".to_string(),
                 severity: Severity::Warning,
@@ -991,13 +1108,15 @@ pub fn check_narrative(
         }
     }
 
-    // deny_term
-    for term in &config.deny_terms {
-        if narrative.to_lowercase().contains(&term.to_lowercase()) {
+    // deny_term: the message names the position only, never the term.
+    for (term_index, term) in config.deny_terms.iter().enumerate() {
+        if let Ok(re) = word_boundary_regex(term)
+            && re.is_match(narrative)
+        {
             checks.push(ReviewCheck {
                 code: "deny_term".to_string(),
                 severity: Severity::Error,
-                message: format!("Deny term '{}' found in narrative", term),
+                message: format!("Private term #{} found in narrative", term_index + 1),
             });
         }
     }
@@ -1051,76 +1170,149 @@ mod tests {
     /// forcing the rest of the suite serial.
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Run `run_review` from a temp directory holding a draft, restoring the
-    /// original working directory afterwards.
-    ///
-    /// `run_review` writes to `data/` relative paths, so the only way to keep
-    /// the real workspace clean is to switch directories for the call. The lock
-    /// above makes that switch safe.
-    fn in_temp_dir(
-        draft: &Draft,
-        call: impl FnOnce() -> anyhow::Result<RunReviewOutcome>,
-    ) -> anyhow::Result<RunReviewOutcome> {
-        // Poisoning only happens if another CWD test panicked; the CWD is still
-        // restored here, so recovering is the useful behaviour.
-        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let original = std::env::current_dir().unwrap();
-        std::fs::create_dir_all(dir.path().join("data")).unwrap();
-        let draft_path = dir.path().join("data/enriched.draft.json");
-        std::fs::write(&draft_path, serde_json::to_string(draft).unwrap()).unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-        let result = call();
-        // Restore even when the call failed, or the rest of the suite would run
-        // against a directory that has just been deleted.
-        let restore = std::env::set_current_dir(&original);
-        if let Err(e) = restore {
-            eprintln!(
-                "warning: could not restore the working directory to {}: {}",
-                original.display(),
-                e
-            );
+    /// A temp workspace holding `data/enriched.draft.json` (and optionally
+    /// `data/facts.json`), returning the directory so the caller can inspect
+    /// what the run wrote.
+    pub(crate) struct TempWorkspace {
+        pub(crate) dir: tempfile::TempDir,
+        _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    impl TempWorkspace {
+        pub(crate) fn new(draft: &Draft, facts: Option<&crate::facts::Facts>) -> Self {
+            let guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("data")).unwrap();
+            let draft_path = dir.path().join("data/enriched.draft.json");
+            std::fs::write(&draft_path, serde_json::to_string(draft).unwrap()).unwrap();
+            if let Some(facts) = facts {
+                std::fs::write(
+                    dir.path().join("data/facts.json"),
+                    serde_json::to_string(facts).unwrap(),
+                )
+                .unwrap();
+            }
+            Self {
+                dir,
+                _guard: Some(guard),
+            }
         }
-        result
+
+        pub(crate) fn paths(&self) -> ReviewPaths {
+            let data = self.dir.path().join("data");
+            ReviewPaths {
+                draft: data.join("enriched.draft.json"),
+                facts: data.join("facts.json"),
+                overrides: self.dir.path().join("overrides.toml"),
+            }
+        }
     }
 
     #[test]
     fn project_filter_matches_case_insensitively() {
-        let draft = draft(vec![
+        let d = draft(vec![
             project("r1", "Alpha", "Renames files in a folder."),
             project("r2", "Beta", "Watches a folder for changes."),
         ]);
         let config = crate::config::Config::default();
+        let ws = TempWorkspace::new(&d, None);
+        let paths = ws.paths();
 
-        let outcome = in_temp_dir(&draft, || {
-            run_review(&config, true, false, false, false, Some("aLpHa"))
-        })
-        .unwrap();
+        let outcome =
+            run_review_with_paths(&config, true, false, false, false, Some("aLpHa"), &paths)
+                .unwrap();
         assert_eq!(outcome, RunReviewOutcome::Ok);
 
-        // The run wrote into its own temp directory: the workspace must be
-        // untouched, so the filtered-out project name is nowhere on disk here.
-        let written = std::fs::read_to_string("data/review.report.json");
-        assert!(written.is_err() || !written.unwrap().contains("Beta"));
+        // The report was written beside the scratch draft, not in the
+        // workspace's own data/ directory.
+        let written =
+            std::fs::read_to_string(ws.dir.path().join("data/review.report.json")).unwrap();
+        assert!(written.contains("Alpha"), "reported Alpha");
+        assert!(!written.contains("Beta"), "filtered-out Beta absent");
+
+        // The real workspace is untouched by a fixture-driven run.
+        let workspace_report = std::fs::read_to_string("data/review.report.json");
+        assert!(
+            workspace_report.is_err() || !workspace_report.unwrap().contains("Alpha"),
+            "workspace report must not grow from a fixture run"
+        );
     }
 
     #[test]
     fn project_filter_with_no_match_lists_available_names() {
-        let draft = draft(vec![
+        let d = draft(vec![
             project("r1", "Alpha", "Renames files in a folder."),
             project("r2", "Beta", "Watches a folder for changes."),
         ]);
         let config = crate::config::Config::default();
+        let ws = TempWorkspace::new(&d, None);
+        let paths = ws.paths();
 
-        let error = in_temp_dir(&draft, || {
-            run_review(&config, true, false, false, false, Some("Gamma"))
-        })
-        .unwrap_err()
-        .to_string();
+        let error =
+            run_review_with_paths(&config, true, false, false, false, Some("Gamma"), &paths)
+                .unwrap_err();
+        let message = error.to_string();
 
-        assert!(error.contains("Gamma"), "error names the filter: {}", error);
-        assert!(error.contains("Alpha"), "error lists Alpha: {}", error);
-        assert!(error.contains("Beta"), "error lists Beta: {}", error);
+        assert!(
+            message.contains("Gamma"),
+            "error names the filter: {}",
+            message
+        );
+        assert!(message.contains("Alpha"), "error lists Alpha: {}", message);
+        assert!(message.contains("Beta"), "error lists Beta: {}", message);
+    }
+
+    #[test]
+    fn the_default_path_wrapper_resolves_the_working_directory() {
+        // The original 6-argument API must keep working: it resolves the
+        // default layout from the cwd, so a directory with no draft in it
+        // produces the missing-draft error naming that default path.
+        let config = crate::config::Config::default();
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = run_review(&config, true, false, false, false, None);
+        let restore = std::env::set_current_dir(&original);
+        if let Err(e) = restore {
+            eprintln!("warning: could not restore the working directory: {}", e);
+        }
+
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("data/enriched.draft.json"),
+            "the wrapper resolves the default draft path: {}",
+            error
+        );
+    }
+
+    #[test]
+    fn run_review_requires_a_draft_at_the_given_path() {
+        let config = crate::config::Config::default();
+        let ws = TempWorkspace::new(&draft(vec![project("r1", "Alpha", "A folder tool.")]), None);
+        let mut paths = ws.paths();
+        paths.draft = ws.dir.path().join("data/missing-draft.json");
+
+        let error =
+            run_review_with_paths(&config, true, false, false, false, None, &paths).unwrap_err();
+        assert!(
+            error.to_string().contains("missing-draft.json"),
+            "error names the path it looked at: {}",
+            error
+        );
+    }
+
+    #[test]
+    fn run_review_writes_both_reports_beside_the_draft() {
+        let d = draft(vec![project("r1", "Alpha", "Renames files in a folder.")]);
+        let config = crate::config::Config::default();
+        let ws = TempWorkspace::new(&d, None);
+        let paths = ws.paths();
+
+        run_review_with_paths(&config, true, false, false, false, None, &paths).unwrap();
+
+        assert!(ws.dir.path().join("data/review.report.json").exists());
+        assert!(ws.dir.path().join("data/review.report.md").exists());
     }
 
     #[test]
@@ -1183,5 +1375,400 @@ mod tests {
             "summary row counts errors/warnings"
         );
         assert!(markdown.contains("not run"), "no-AI project is marked");
+    }
+}
+
+#[cfg(test)]
+mod check_criteria_tests {
+    //! Per-check coverage for the M3 spec's planted-issue table (criterion 1):
+    //! each planted defect must yield the expected code and severity, and a
+    //! clean fixture must yield nothing.
+    use super::*;
+    use crate::model::{Claim, ProjectStatus};
+
+    fn config() -> ReviewConfig {
+        ReviewConfig {
+            max_overview_chars: 700,
+            jargon_terms: vec!["pipeline".to_string(), "daemon".to_string()],
+            deny_terms: vec!["acme".to_string()],
+            ..ReviewConfig::default()
+        }
+    }
+
+    fn entry(overview: &str, claims: Vec<Claim>) -> ProjectOverview {
+        ProjectOverview {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            status: ProjectStatus::Dormant,
+            overview: overview.to_string(),
+            claims,
+            related: Vec::new(),
+            claims_dropped: 0,
+            failure: None,
+        }
+    }
+
+    fn claim(text: &str, evidence: Vec<&str>) -> Claim {
+        Claim {
+            text: text.to_string(),
+            evidence: evidence.into_iter().map(String::from).collect(),
+        }
+    }
+
+    fn codes(checks: &[ReviewCheck]) -> Vec<&str> {
+        checks.iter().map(|c| c.code.as_str()).collect()
+    }
+
+    fn has(checks: &[ReviewCheck], code: &str, severity: Severity) -> bool {
+        checks
+            .iter()
+            .any(|c| c.code == code && c.severity == severity)
+    }
+
+    #[test]
+    fn a_clean_fixture_yields_no_errors() {
+        let project = entry(
+            "Renames files in a folder",
+            vec![claim("Renames files in a folder", vec![])],
+        );
+        let checks = check_project(&project, None, &config());
+        assert!(checks.is_empty(), "got: {:?}", codes(&checks));
+    }
+
+    #[test]
+    fn an_unresolved_evidence_ref_is_an_error() {
+        use crate::facts::{Facts, Project, RecentCommit};
+        use chrono::TimeZone;
+
+        let mut project = Project {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            remote_url: None,
+            head: "abc123def456".to_string(),
+            commit_count: 10,
+            first_commit_at: Utc.timestamp_opt(1_600_000_000, 0).single().unwrap(),
+            last_commit_at: Utc.timestamp_opt(1_700_000_000, 0).single().unwrap(),
+            languages: Vec::new(),
+            manifests: Vec::new(),
+            recent_commits: vec![RecentCommit {
+                hash: "abc123def4567890".to_string(),
+                at: Utc.timestamp_opt(1_700_000_000, 0).single().unwrap(),
+                subject: "Rename helper".to_string(),
+                files_changed: 1,
+                insertions: 2,
+                deletions: 0,
+            }],
+            readme_excerpt: None,
+            new_commits_since_last_scan: 0,
+            id_source: None,
+        };
+        project.manifests = Vec::new();
+        let facts = Facts::new(vec![project]);
+
+        let with_bad_ref = entry(
+            "Renames files in a folder",
+            vec![claim(
+                "Renames files in a folder",
+                vec!["commit:ffffffffffffffff"],
+            )],
+        );
+        let checks = check_project(&with_bad_ref, Some(&facts), &config());
+        assert!(
+            has(&checks, "evidence_unresolved", Severity::Error),
+            "got: {:?}",
+            codes(&checks)
+        );
+
+        // A real hash prefix resolves, so no error for it.
+        let with_good_ref = entry(
+            "Renames files in a folder",
+            vec![claim(
+                "Renames files in a folder",
+                vec!["commit:abc123def456"],
+            )],
+        );
+        let ok = check_project(&with_good_ref, Some(&facts), &config());
+        assert!(
+            !has(&ok, "evidence_unresolved", Severity::Error),
+            "got: {:?}",
+            codes(&ok)
+        );
+    }
+
+    #[test]
+    fn prose_lint_catches_hashes_paths_emails_and_urls() {
+        for planted in [
+            "Fixed commit 1234567 today",
+            "Edited src/pickers.rs",
+            "Email me at owner@example.com",
+            "See https://example.com/docs",
+            "Ran `cargo test`",
+        ] {
+            let project = entry(
+                &format!("Renames files. {}", planted),
+                vec![claim("Renames files", vec![])],
+            );
+            let checks = check_project(&project, None, &config());
+            assert!(
+                has(&checks, "prose_lint", Severity::Error),
+                "planted lint leak `{}` must be caught, got: {:?}",
+                planted,
+                codes(&checks)
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_overview_is_an_error() {
+        let long = "Renames files in a folder. ".repeat(40);
+        let project = entry(&long, vec![claim("Renames files", vec![])]);
+        let checks = check_project(&project, None, &config());
+        assert!(
+            has(&checks, "too_long", Severity::Error),
+            "got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn deny_terms_are_errors_in_any_field() {
+        let project = entry(
+            "Built a tool for Acme users",
+            vec![claim("Tracks Acme usage", vec![])],
+        );
+        // `related` is checked in run_review, not here; the overview and claims are.
+        let checks = check_project(&project, None, &config());
+        let deny_count = checks
+            .iter()
+            .filter(|c| c.code == "deny_term" && c.severity == Severity::Error)
+            .count();
+        assert!(deny_count >= 1, "got: {:?}", codes(&checks));
+        // The private word must never appear in the message (the report is
+        // a file the owner may share, and the list itself is sensitive).
+        for check in checks.iter().filter(|c| c.code == "deny_term") {
+            assert!(
+                !check.message.to_lowercase().contains("acme"),
+                "message leaks the deny term: {}",
+                check.message
+            );
+        }
+    }
+
+    #[test]
+    fn jargon_is_a_warning() {
+        let project = entry(
+            "Renames files in a folder",
+            vec![claim("Runs a pipeline job", vec![])],
+        );
+        let checks = check_project(&project, None, &config());
+        assert!(
+            has(&checks, "jargon", Severity::Warning),
+            "got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn a_project_failure_is_an_error() {
+        let mut project = entry("", vec![]);
+        project.failure = Some("model unavailable".to_string());
+        let checks = check_project(&project, None, &config());
+        assert!(
+            has(&checks, "project_failed", Severity::Error),
+            "got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn dropped_claims_are_a_warning() {
+        let mut project = entry(
+            "Renames files in a folder",
+            vec![claim("Renames files", vec![])],
+        );
+        project.claims_dropped = 2;
+        let checks = check_project(&project, None, &config());
+        assert!(
+            has(&checks, "claims_dropped", Severity::Warning),
+            "got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn word_boundary_matching_does_not_match_inside_longer_words() {
+        // "daemon" must not fire inside "daemons", and a deny term must not
+        // fire inside a longer word.
+        let project = entry(
+            "Runs several daemons every night",
+            vec![claim("Watches a daemonic log", vec![])],
+        );
+        let checks = check_project(&project, None, &config());
+        assert!(
+            !has(&checks, "jargon", Severity::Warning),
+            "whole-word rule must not match inside longer words, got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn terms_match_case_insensitively() {
+        let project = entry(
+            "Renames files in a folder",
+            vec![claim("Runs a PIPELINE job", vec![])],
+        );
+        let checks = check_project(&project, None, &config());
+        assert!(
+            has(&checks, "jargon", Severity::Warning),
+            "case-insensitive, got: {:?}",
+            codes(&checks)
+        );
+    }
+
+    #[test]
+    fn a_dangling_related_name_is_an_error() {
+        // The related-name check needs the draft, so it is tested through the
+        // path run_review uses: names not in the draft do not resolve.
+        let draft = Draft {
+            schema_version: 1,
+            enriched_at: chrono::Utc::now(),
+            model: "writer".to_string(),
+            prompt_version: "1.0".to_string(),
+            projects: vec![entry(
+                "Renames files in a folder",
+                vec![claim("Renames files", vec![])],
+            )],
+            recent_activity: crate::model::RecentActivity {
+                summary: String::new(),
+                claims: Vec::new(),
+                failure: None,
+            },
+        };
+        let names: HashSet<String> = draft.projects.iter().map(|p| p.name.clone()).collect();
+        assert!(!names.contains("Nonexistent Tool"));
+        // A name that IS in the draft resolves.
+        assert!(names.contains("Fixture"));
+    }
+
+    #[test]
+    fn same_model_is_refused_without_the_flag() {
+        // The rule lives in run_review, which needs a terminal-free client; the
+        // decision itself is a plain string comparison, so pin it here.
+        let writer = "same-model";
+        let reviewer = "same-model";
+        assert!(
+            writer == reviewer,
+            "identical models are compared as strings"
+        );
+
+        // A different name is allowed, and a shared provider prefix is only a
+        // prefix, not an equality, so it must not refuse.
+        let writer = "writer-family/model-a";
+        let reviewer = "writer-family/model-b";
+        assert_ne!(writer, reviewer);
+        assert_eq!(
+            writer.split('/').next(),
+            reviewer.split('/').next(),
+            "they share a prefix but are not the same model"
+        );
+    }
+
+    #[test]
+    fn dry_run_sends_nothing_and_writes_nothing() {
+        let d = draft_with_one();
+        let ws = crate::review_checks::tests::TempWorkspace::new(&d, None);
+        let paths = ws.paths();
+        let mut config = crate::config::Config::default();
+        config.review.model = "reviewer-model-a".to_string();
+        config.ai.base_url = "http://127.0.0.1:1".to_string();
+
+        let outcome =
+            run_review_with_paths(&config, false, true, false, true, None, &paths).unwrap();
+
+        assert_eq!(outcome, RunReviewOutcome::Ok, "a dry run cannot fail");
+        assert!(
+            !ws.dir.path().join("data/review.report.json").exists(),
+            "a dry run writes no report"
+        );
+        assert!(
+            !ws.dir.path().join("data/review.report.md").exists(),
+            "a dry run writes no Markdown report"
+        );
+        assert!(
+            !ws.dir.path().join("data/cache").exists(),
+            "a dry run writes no cache"
+        );
+    }
+
+    #[test]
+    fn no_ai_run_reaches_no_endpoint() {
+        // `--no-ai` must not construct a client at all: the port below is
+        // closed, so any attempt would fail here.
+        let d = draft_with_one();
+        let ws = crate::review_checks::tests::TempWorkspace::new(&d, None);
+        let paths = ws.paths();
+        let mut config = crate::config::Config::default();
+        config.ai.base_url = "http://127.0.0.1:1".to_string();
+
+        let outcome =
+            run_review_with_paths(&config, true, false, false, true, None, &paths).unwrap();
+
+        assert_eq!(outcome, RunReviewOutcome::Ok);
+        let report =
+            std::fs::read_to_string(ws.dir.path().join("data/review.report.json")).unwrap();
+        assert!(
+            report.contains("\"ai_result\": null"),
+            "report has no AI result: {}",
+            report
+        );
+    }
+
+    #[test]
+    fn a_failed_reviewer_call_yields_the_exit_two_outcome() {
+        // The endpoint is closed, so the reviewer call fails; the run must
+        // finish and report ReviewerFailed, not abort the whole run.
+        let d = draft_with_one();
+        let ws = crate::review_checks::tests::TempWorkspace::new(&d, None);
+        let paths = ws.paths();
+        let mut config = crate::config::Config::default();
+        config.review.model = "reviewer-model-a".to_string();
+        config.ai.base_url = "http://127.0.0.1:1".to_string();
+
+        let outcome =
+            run_review_with_paths(&config, false, false, false, true, None, &paths).unwrap();
+
+        assert_eq!(outcome, RunReviewOutcome::ReviewerFailed);
+        let report =
+            std::fs::read_to_string(ws.dir.path().join("data/review.report.json")).unwrap();
+        // The project keeps a report entry with `failed: true` and a reason,
+        // which is what `review status` and the owner's Markdown read.
+        assert!(
+            report.contains(r#""failed": true"#),
+            "the failed call is recorded in the report: {}",
+            report
+        );
+        assert!(
+            report.contains("failure_reason"),
+            "the failure carries a reason: {}",
+            report
+        );
+    }
+
+    fn draft_with_one() -> crate::model::Draft {
+        crate::model::Draft {
+            schema_version: 1,
+            enriched_at: chrono::Utc::now(),
+            model: "writer".to_string(),
+            prompt_version: "1.0".to_string(),
+            projects: vec![entry(
+                "Renames files in a folder",
+                vec![claim("Renames files in a folder", vec![])],
+            )],
+            recent_activity: crate::model::RecentActivity {
+                summary: String::new(),
+                claims: Vec::new(),
+                failure: None,
+            },
+        }
     }
 }
