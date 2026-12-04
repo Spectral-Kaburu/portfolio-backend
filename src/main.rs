@@ -377,12 +377,13 @@ fn main() -> Result<()> {
                 format!("Failed to read overrides from {}", overrides.display())
             })?;
 
-            review_ui::run_interactive_loop(
+            review_ui::run_interactive_loop_with_path(
                 &report,
                 &draft,
                 &mut overrides_state,
                 &facts,
                 &config.review,
+                &overrides,
             )
             .context("Interactive review failed")?;
 
@@ -414,36 +415,36 @@ fn main() -> Result<()> {
             command:
                 Some(ReviewCommands::Narrative {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     dry_run,
-                    force: _,
+                    force,
                 }),
             ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            // TODO(w9-narr): the narrative worker lands a 7-arg
-            // run_narrative_review; this temporary 2-arg call keeps the binary
-            // building until it is merged. Remove this call entirely.
-            narrative::run_narrative_review(&config.review, dry_run)
-                .context("Narrative review failed")?;
+            narrative::run_narrative_review_with_paths(
+                &config, &facts, &draft, &overrides, dry_run, force, false,
+            )
+            .context("Narrative review failed")?;
         }
         Commands::Review {
             command:
                 Some(ReviewCommands::Export {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     output,
                 }),
             ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            export::run_export(&config.review, &output).context("Review export failed")?;
+            export::run_export_with_paths(&config.review, &draft, &overrides, &facts, &output)
+                .context("Review export failed")?;
         }
     }
 
