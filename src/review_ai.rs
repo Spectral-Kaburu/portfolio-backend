@@ -367,26 +367,48 @@ fn validate_ai_response_with_retry(
     match first {
         Ok(result) if !result.failed => Ok(result),
         Ok(result) => {
-            // Failed validation but parsed - try repair
-            repair_and_retry(
-                client,
-                request,
-                config,
-                review,
-                &result.failure_reason.unwrap_or_default(),
-            )
+            // Failed validation but parsed - try repair. The reason is
+            // normalised first: an already-flagged failure from a cache entry
+            // or a structural gate can carry no reason, and the prompt below
+            // would otherwise read "Your previous response was invalid: .".
+            let reason = repair_reason(result.failure_reason.as_deref());
+            repair_and_retry(client, request, config, review, &reason)
         }
-        Err(_) => {
-            // Parse failed - try repair
-            repair_and_retry(
-                client,
-                request,
-                config,
-                review,
-                "Failed to parse JSON response",
-            )
+        Err(error) => {
+            // Parse failed - try repair. The typed error's message describes
+            // what was wrong (an out-of-range verdict index, a truncated
+            // object), which is far more actionable than a generic label.
+            let reason = repair_reason(Some(&error.to_string()));
+            repair_and_retry(client, request, config, review, &reason)
         }
     }
+}
+
+/// The reason a repair request tells the model it failed.
+///
+/// Never empty: the repair prompt reads "Your previous response was invalid:
+/// {reason}", so an empty reason tells the model nothing about the problem it
+/// is being asked to fix, and a whitespace-only reason is no better. The
+/// fallback names the gate set rather than inventing a specific fault. The
+/// reason is also capped, because a long error chain (a serde parse error
+/// lists the offending line and column) wastes tokens without helping.
+fn repair_reason(reason: Option<&str>) -> String {
+    const MAX_REASON_CHARS: usize = 200;
+    let raw = reason
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("Validation gates failed");
+    if raw.chars().count() <= MAX_REASON_CHARS {
+        return raw.to_string();
+    }
+    // RUST NOTE: truncate() cuts at a byte offset, which panics inside a
+    // multi-byte character, so the cut is taken at a char boundary instead.
+    let cut = raw
+        .char_indices()
+        .nth(MAX_REASON_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(raw.len());
+    format!("{}...", &raw[..cut])
 }
 
 /// Attempt to repair a failed response by asking the model to fix it.
@@ -397,6 +419,10 @@ fn repair_and_retry(
     review: Option<&ReviewContext<'_>>,
     error_reason: &str,
 ) -> Result<AiReviewResult> {
+    // Normalise here too, so the prompt can never carry an empty or blank
+    // reason regardless of what the caller passes: the model is told what to
+    // fix, and a blank "invalid: ." is a wasted retry.
+    let reason = repair_reason(Some(error_reason));
     let mut repair_request = original_request.clone();
     repair_request.messages.push(ChatMessage {
         role: "assistant".to_string(),
@@ -406,7 +432,7 @@ fn repair_and_retry(
         role: "user".to_string(),
         content: format!(
             "Your previous response was invalid: {}. Reply with ONLY the JSON object, no code fences, no extra text.",
-            error_reason
+            reason
         ),
     });
 
@@ -1829,5 +1855,91 @@ deny_terms = ["private-word"]
     /// server thread, so a test that inspects bodies immediately can race it.
     fn settle() {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod repair_reason_tests {
+    //! Regression tests for review round 1 finding F4: a failed validation
+    //! must reach the repair prompt with a descriptive, nonempty reason.
+    use super::*;
+
+    #[test]
+    fn f4_empty_and_blank_reasons_get_a_descriptive_fallback() {
+        for blank in [None, Some(""), Some("   "), Some("\n\t ")] {
+            let reason = repair_reason(blank);
+            assert!(
+                !reason.trim().is_empty(),
+                "blank input produced an empty repair reason"
+            );
+        }
+        assert_eq!(repair_reason(None), "Validation gates failed");
+        assert_eq!(repair_reason(Some("")), "Validation gates failed");
+    }
+
+    /// A caller that passes an already-normalised reason keeps it verbatim.
+    #[test]
+    fn f4_a_descriptive_reason_survives_unchanged() {
+        let reason = repair_reason(Some(
+            "AI returned a verdict for claim index 7, but the project has 1 claim(s)",
+        ));
+        assert!(
+            reason.contains("index 7"),
+            "the specific reason must reach the model: {}",
+            reason
+        );
+        assert!(
+            !reason.ends_with("..."),
+            "no needless truncation: {}",
+            reason
+        );
+    }
+
+    /// A long reason is capped so the prompt does not waste tokens.
+    #[test]
+    fn f4_a_long_reason_is_capped_with_an_ellipsis() {
+        let long = "x".repeat(500);
+        let reason = repair_reason(Some(&long));
+        assert!(
+            reason.ends_with("..."),
+            "got: {}",
+            &reason[..reason.len().min(20)]
+        );
+        assert!(
+            reason.chars().count() <= 203,
+            "got {} chars",
+            reason.chars().count()
+        );
+    }
+
+    /// Cutting inside a multi-byte character must not panic.
+    #[test]
+    fn f4_cutting_a_multibyte_reason_does_not_panic() {
+        let reason = repair_reason(Some(&"é".repeat(300)));
+        assert!(reason.ends_with("..."), "multibyte cut is safe");
+        assert!(reason.is_char_boundary(reason.len()));
+    }
+
+    /// The end-to-end case F4 names: a `failed` result with no reason must
+    /// still produce a repair prompt that describes a real problem.
+    #[test]
+    fn f4_the_repair_prompt_is_never_blank() {
+        // This is the exact prompt shape repair_and_retry builds; the reason
+        // is gone through repair_reason first, so build it the same way and
+        // assert the message still tells the model what to fix.
+        let reason = repair_reason(None);
+        let prompt = format!(
+            "Your previous response was invalid: {}. Reply with ONLY the JSON object, no code fences, no extra text.",
+            reason
+        );
+        assert!(
+            prompt.contains("invalid: Validation gates failed"),
+            "got: {}",
+            prompt
+        );
+        assert!(
+            !prompt.contains("invalid: ."),
+            "a blank reason must not reach the model"
+        );
     }
 }
