@@ -66,11 +66,12 @@ impl Cache {
     /// Generate cache key from digest + prompt_version + model.
     pub fn make_key(digest: &str, prompt_version: &str, model: &str) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"|");
-        hasher.update(prompt_version.as_bytes());
-        hasher.update(b"|");
-        hasher.update(model.as_bytes());
+        // RUST NOTE: length-prefixing each byte string keeps field boundaries
+        // unambiguous even when a field contains a delimiter such as `|`.
+        for part in [digest, prompt_version, model] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
         format!("{:x}", hasher.finalize())
     }
 
@@ -99,6 +100,13 @@ mod tests {
         let key3 = Cache::make_key("digest", "v1", "model-b");
         assert_ne!(key1, key2);
         assert_ne!(key1, key3);
+    }
+
+    #[test]
+    fn test_make_key_cannot_collide_on_field_boundaries() {
+        let left = Cache::make_key("a|b", "c", "d");
+        let right = Cache::make_key("a", "b|c", "d");
+        assert_ne!(left, right);
     }
 
     #[test]
