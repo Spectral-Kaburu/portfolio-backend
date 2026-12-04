@@ -76,8 +76,12 @@ pub fn check_project(
     // The terms are the owner's private words and the deny list itself is
     // sensitive, so the message says WHERE the hit is but never repeats the
     // term: the report must not become a dictionary of the private list.
-    // A compare using `contains` would also match inside longer words, which
-    // flags innocent text, so matching is whole-word and case-insensitive.
+    // "Deny term" is the reviewer's vocabulary for a private word: the config
+    // key is `deny_terms`, the M3 code is `deny_term`, and the owner sees the
+    // two as one thing. Only the number and the location are named, never the
+    // word. A compare using `contains` would also match inside longer words,
+    // which flags innocent text, so matching is whole-word and
+    // case-insensitive.
     for (term_index, term) in config.deny_terms.iter().enumerate() {
         let Ok(re) = word_boundary_regex(term) else {
             continue;
@@ -108,7 +112,7 @@ pub fn check_project(
                 code: "deny_term".to_string(),
                 severity: Severity::Error,
                 message: format!(
-                    "Private term #{} found in {}",
+                    "Deny term #{} found in {}",
                     term_index + 1,
                     locations.join(", ")
                 ),
@@ -1116,7 +1120,7 @@ pub fn check_narrative(
             checks.push(ReviewCheck {
                 code: "deny_term".to_string(),
                 severity: Severity::Error,
-                message: format!("Private term #{} found in narrative", term_index + 1),
+                message: format!("Deny term #{} found in narrative", term_index + 1),
             });
         }
     }
@@ -1769,6 +1773,110 @@ mod check_criteria_tests {
                 claims: Vec::new(),
                 failure: None,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod reviewer_followup_tests {
+    //! Regression tests for review round 1 findings F2 and F4.
+    use super::*;
+    use crate::model::{Claim, ProjectStatus};
+
+    fn config_with_deny(term: &str) -> ReviewConfig {
+        ReviewConfig {
+            deny_terms: vec![term.to_string()],
+            ..ReviewConfig::default()
+        }
+    }
+
+    fn entry_with(text: &str) -> ProjectOverview {
+        ProjectOverview {
+            repo_id: "repo-1".to_string(),
+            name: "Fixture".to_string(),
+            status: ProjectStatus::Dormant,
+            overview: text.to_string(),
+            claims: vec![Claim {
+                text: "Tracks daily usage".to_string(),
+                evidence: Vec::new(),
+            }],
+            related: Vec::new(),
+            claims_dropped: 0,
+            failure: None,
+        }
+    }
+
+    /// F2: the message must say "Deny term", matching the `deny_terms` config
+    /// key and the `deny_term` check code, and must never contain the term.
+    #[test]
+    fn f2_deny_term_message_uses_config_vocabulary() {
+        const PRIVATE: &str = "handshake-codon";
+        let checks = check_project(
+            &entry_with("Built a tool tracking handshake-codon usage"),
+            None,
+            &config_with_deny(PRIVATE),
+        );
+        let deny = checks
+            .iter()
+            .find(|c| c.code == "deny_term")
+            .expect("a deny_term check is raised");
+
+        assert!(
+            deny.message.starts_with("Deny term #"),
+            "message should use the config's vocabulary, got: {}",
+            deny.message
+        );
+        assert!(
+            !deny.message.to_lowercase().contains(PRIVATE),
+            "message must still never contain the term itself, got: {}",
+            deny.message
+        );
+    }
+
+    /// The narrative check follows the same wording.
+    #[test]
+    fn f2_deny_term_message_wording_in_narrative() {
+        const PRIVATE: &str = "handshake-codon";
+        let checks = check_narrative(
+            "Worked on a tool for handshake-codon users",
+            &[],
+            &config_with_deny(PRIVATE),
+        );
+        let deny = checks
+            .iter()
+            .find(|c| c.code == "deny_term")
+            .expect("a deny_term check is raised");
+
+        assert!(
+            deny.message.starts_with("Deny term #"),
+            "got: {}",
+            deny.message
+        );
+        assert!(
+            !deny.message.to_lowercase().contains(PRIVATE),
+            "got: {}",
+            deny.message
+        );
+    }
+
+    /// No message anywhere in a deny-term report leaks the term.
+    #[test]
+    fn f2_no_message_leaks_the_deny_term() {
+        const PRIVATE: &str = "acme";
+        let mut project = entry_with("Built for Acme users");
+        project.claims = vec![Claim {
+            text: "Tracks Acme usage".to_string(),
+            evidence: Vec::new(),
+        }];
+        project.related = vec!["Acme Related".to_string()];
+
+        let checks = check_project(&project, None, &config_with_deny(PRIVATE));
+        for check in checks.iter().filter(|c| c.code == "deny_term") {
+            assert!(
+                !check.message.to_lowercase().contains(PRIVATE),
+                "message leaks the term: {}",
+                check.message
+            );
         }
     }
 }
