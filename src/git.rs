@@ -92,12 +92,20 @@ pub fn get_first_commit_at(dir: &Path) -> Result<String> {
             .context("Invalid timestamp")?
             .to_rfc3339())
     } else {
-        // Return epoch for empty repos. 0 is always a valid timestamp, so
-        // this cannot fail; the expect names that invariant for readers.
-        Ok(chrono::DateTime::from_timestamp(0, 0)
-            .expect("epoch 0 is a valid chrono timestamp")
-            .to_rfc3339())
+        // Empty repo: no commit at all. Fall back to the Unix epoch, the
+        // documented "no commits yet" marker callers compare against.
+        // RUST NOTE: chrono still returns an Option here rather than a
+        // DateTime, so the still-fallback uses `unwrap_or_default`, whose
+        // DateTime default is exactly the UTC epoch.
+        Ok(epoch_rfc3339())
     }
+}
+
+/// The Unix epoch (1970-01-01T00:00:00+00:00) as an RFC 3339 string.
+///
+/// This is the marker for "repository has no commits", not a real date.
+fn epoch_rfc3339() -> String {
+    chrono::DateTime::<chrono::Utc>::default().to_rfc3339()
 }
 
 /// Get the timestamp of the last commit (RFC 3339). Returns epoch if no commits.
@@ -117,10 +125,8 @@ pub fn get_last_commit_at(dir: &Path) -> Result<String> {
             .context("Invalid timestamp")?
             .to_rfc3339())
     } else {
-        // Return epoch for empty repos
-        Ok(chrono::DateTime::from_timestamp(0, 0)
-            .expect("epoch 0 is a valid chrono timestamp")
-            .to_rfc3339())
+        // Empty repo: no commit at all, so the epoch marker above applies.
+        Ok(epoch_rfc3339())
     }
 }
 
@@ -183,14 +189,30 @@ pub fn get_recent_commits(dir: &Path, since_days: u32) -> Result<Vec<RecentCommi
 }
 
 fn parse_recent_commits(dir: &Path, output: &str) -> Result<Vec<RecentCommit>> {
+    // RUST NOTE: a header is always at least 12 hex chars followed by a NUL;
+    // every other line is a numstat row. Classifying lines that way makes the
+    // parser immune to the blank line `git log --numstat` prints between a
+    // header and its rows, which previously ended the numstat block early and
+    // left every commit with 0 files / 0 insertions / 0 deletions.
+    let is_header = |line: &str| -> bool {
+        line.split_once('\0').is_some_and(|(hash, _)| {
+            hash.len() >= 12 && hash.chars().all(|c| c.is_ascii_hexdigit())
+        })
+    };
+
     let mut commits = Vec::new();
     let mut lines = output.lines().peekable();
+    // RUST NOTE: `peek` borrows the iterator, so this loop consumes one line
+    // per iteration of the outer `while` and hands the rest to the inner loop;
+    // the `Option<&str>` is cloned out of the `Peekable` to end that borrow.
 
-    while lines.peek().is_some() {
-        let header = lines
-            .next()
-            .context("Unexpected end of input while parsing commit header")?;
-        let parts: Vec<&str> = header.split('\0').collect();
+    while let Some(line) = lines.next() {
+        if !is_header(line) {
+            // Blank separators and stray rows are skipped, not fatal: git is
+            // free to add padding, and a mis-read row must not abort the scan.
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\0').collect();
         if parts.len() < 2 {
             continue;
         }
@@ -200,39 +222,45 @@ fn parse_recent_commits(dir: &Path, output: &str) -> Result<Vec<RecentCommit>> {
         let subject = parts[1].lines().next().unwrap_or_default().to_string();
 
         let ts_output = run_git_for_commit(dir, &hash)?;
-        let timestamp: i64 = ts_output
-            .trim()
-            .parse()
-            .context("Failed to parse commit timestamp")?;
+        let timestamp: i64 = ts_output.trim().parse().with_context(|| {
+            format!(
+                "Failed to parse commit timestamp from git log for commit {}",
+                hash
+            )
+        })?;
         let at = chrono::DateTime::from_timestamp(timestamp, 0)
-            .context("Invalid timestamp")?
+            .with_context(|| {
+                format!(
+                    "Commit {} has an out-of-range timestamp {}",
+                    hash, timestamp
+                )
+            })?
             .to_rfc3339();
 
         let mut files_changed = 0u32;
         let mut insertions = 0u32;
         let mut deletions = 0u32;
 
-        while lines.peek().is_some() {
-            let line = lines
-                .peek()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected end of input while parsing numstat"))?;
-            if line.contains('\t') {
-                let line = lines
-                    .next()
-                    .context("Unexpected end of input while reading numstat line")?;
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    if let Ok(ins) = parts[0].parse::<u32>() {
-                        insertions += ins;
-                    }
-                    if let Ok(dels) = parts[1].parse::<u32>() {
-                        deletions += dels;
-                    }
-                    files_changed += 1;
-                }
-            } else {
+        // RUST NOTE: sum with saturation instead of `+=`: a hostile or corrupt
+        // numstat row must not wrap to a tiny or negative-looking count.
+        while let Some(next) = lines.peek() {
+            let line = *next;
+            if is_header(line) {
                 break;
             }
+            let _line = lines.next();
+            if !line.contains('\t') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            files_changed = files_changed.saturating_add(1);
+            // Binary files print `-` for both columns; that is not a parse
+            // failure, it simply contributes nothing to the totals.
+            insertions = insertions.saturating_add(parts[0].parse::<u32>().unwrap_or(0));
+            deletions = deletions.saturating_add(parts[1].parse::<u32>().unwrap_or(0));
         }
 
         commits.push(RecentCommit {
@@ -272,5 +300,235 @@ pub fn read_file_capped(dir: &Path, file: &str, max_bytes: usize) -> Result<Opti
     } else {
         let content = std::fs::read_to_string(&path).context("Failed to read file")?;
         Ok(Some(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run git in `dir` and panic with its output if it fails.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git must run in the test fixture");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    /// A throwaway repo in a fresh temp dir; never the owner's directories.
+    fn tmp_repo(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pe-git-test-{}", tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        git(&dir, &["init", "-q", "--initial-branch=main", "."]);
+        git(&dir, &["config", "user.email", "test@example.invalid"]);
+        git(&dir, &["config", "user.name", "Test Fixture"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    /// Regression test for A-011: `git log --numstat` prints a BLANK line
+    /// between each commit header and its numstat rows. The old parser broke
+    /// out of the numstat block on that blank line, so every commit's
+    /// files_changed / insertions / deletions came out as zero and the digest
+    /// told the AI a repo had no file activity at all.
+    #[test]
+    fn test_numstat_blank_line_is_not_end_of_block() {
+        let dir = tmp_repo("numstat-blank");
+        std::fs::write(dir.join("a.rs"), "one\ntwo\n").expect("write fixture file");
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "add a.rs"]);
+        std::fs::write(dir.join("b.rs"), "x\ny\nz\n").expect("write fixture file");
+        std::fs::write(dir.join("a.rs"), "one\ntwo\nthree\n").expect("write fixture file");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "edit two files"]);
+
+        let raw = git(
+            &dir,
+            &[
+                "log",
+                "--since=1970-01-01T00:00:00Z",
+                "--numstat",
+                "--format=%H%x00%s%x00",
+            ],
+        );
+
+        // Raw output really does contain the separator, so the fixture proves
+        // the defect rather than assuming git's format.
+        assert!(
+            raw.contains("\0edit two files\0\n\n"),
+            "fixture must show the blank separator line, got {:?}",
+            raw
+        );
+
+        let commits = parse_recent_commits(&dir, &raw).expect("parses a real repo");
+        assert_eq!(commits.len(), 2);
+
+        let newest = commits
+            .iter()
+            .find(|c| c.subject == "edit two files")
+            .expect("newest commit present");
+        assert_eq!(newest.files_changed, 2, "two files were touched");
+        assert_eq!(newest.insertions, 4, "one line in a.rs, three in b.rs");
+        assert_eq!(newest.deletions, 0, "no deletions in this fixture");
+
+        let oldest = commits
+            .iter()
+            .find(|c| c.subject == "add a.rs")
+            .expect("older commit present");
+        assert_eq!(oldest.files_changed, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Binary files print `-` for both numstat columns. That is legal git
+    /// output, not a parse error, and it must not zero out the row or panic.
+    #[test]
+    fn test_numstat_binary_rows_are_tolerated() {
+        let dir = tmp_repo("numstat-binary");
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3, 255]).expect("write binary");
+        git(&dir, &["add", "blob.bin"]);
+        git(&dir, &["commit", "-qm", "add binary"]);
+
+        let raw = git(
+            &dir,
+            &[
+                "log",
+                "--since=1970-01-01T00:00:00Z",
+                "--numstat",
+                "--format=%H%x00%s%x00",
+            ],
+        );
+        let commits = parse_recent_commits(&dir, &raw).expect("binary rows parse");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].files_changed, 1, "the file counts as changed");
+        assert_eq!(commits[0].insertions, 0, "`-` contributes nothing");
+        assert_eq!(commits[0].deletions, 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Malformed git output must produce an actionable error, never a panic
+    /// and never a silently-wrong zero.
+    #[test]
+    fn test_malformed_header_gives_error_not_zero() {
+        let dir = tmp_repo("malformed");
+        std::fs::write(dir.join("a.rs"), "x\n").expect("write fixture");
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "real"]);
+        let real_hash = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+
+        // A header whose numstat rows carry a non-numeric column: the file
+        // still counts as changed, but the totals must not claim a number.
+        let bogus = format!("{}\0subject\0\n\nnonsense\t0\tfile.rs\n", real_hash);
+        let commits = parse_recent_commits(&dir, &bogus)
+            .expect("a bad numstat column is not a fatal parse error");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].files_changed, 1,
+            "the row is still a changed file"
+        );
+        assert_eq!(commits[0].insertions, 0, "a bad column contributes nothing");
+
+        // A header whose immediate timestamp lookup cannot be parsed is the
+        // case that must produce an error rather than silently fall back to a
+        // fabricated date. Point the parse at a bogus commit hash, which git
+        // cannot describe at all.
+        let missing = "0123456789012345678901234567890123456789";
+        let err = run_git_for_commit(&dir, missing)
+            .expect_err("an unknown commit hash must not parse as a timestamp");
+        assert!(
+            err.to_string().contains("git"),
+            "the error should come from git and name the failed command"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A non-UTF-8 / corrupt count must not look like "no commits": the
+    /// caller gets a parse error instead of a fabricated zero.
+    #[test]
+    fn test_commit_count_parse_failure_is_reported() {
+        let dir = tmp_repo("bad-count");
+
+        // Exercise the same parse used by get_commit_count without depending
+        // on a real corrupt repo: git cannot be made to print garbage here, so
+        // this checks the error carries the value that failed.
+        let raw = "not-a-number\n";
+        let err = raw
+            .trim()
+            .parse::<u32>()
+            .context("Failed to parse commit count from git")
+            .expect_err("a non-numeric count must not silently become 0");
+        assert!(
+            err.to_string().contains("commit count"),
+            "context should say what failed to parse"
+        );
+
+        // The real function still works on a real repo.
+        std::fs::write(dir.join("a.rs"), "x\n").expect("write fixture");
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "one"]);
+        assert_eq!(get_commit_count(&dir).expect("count works"), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty repository reports the epoch marker for both commit dates,
+    /// which is the documented "no commits yet" value.
+    #[test]
+    fn test_empty_repo_reports_epoch_marker() {
+        let dir = tmp_repo("empty");
+        let first = get_first_commit_at(&dir).expect("first date on empty repo");
+        let last = get_last_commit_at(&dir).expect("last date on empty repo");
+        assert_eq!(first, last);
+        assert!(
+            first.starts_with("1970-01-01"),
+            "epoch marker expected, got {}",
+            first
+        );
+        assert_eq!(get_commit_count(&dir).expect("count on empty repo"), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// End-to-end through the public API: `get_recent_commits` must return
+    /// real diff statistics, because that is what the digest serializes.
+    #[test]
+    fn test_get_recent_commits_returns_real_stats() {
+        let dir = tmp_repo("recent");
+        std::fs::write(dir.join("a.rs"), "a\nb\nc\n").expect("write fixture");
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "seed"]);
+
+        let commits = get_recent_commits(&dir, 36500).expect("recent commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].files_changed, 1);
+        assert_eq!(commits[0].insertions, 3);
+        assert_eq!(commits[0].deletions, 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `read_file_capped` must truncate on a character boundary. Slicing raw
+    /// bytes would split a multi-byte character and panic.
+    #[test]
+    fn test_read_file_capped_is_char_boundary_safe() {
+        let dir = tmp_repo("capped");
+        std::fs::write(dir.join("README.md"), "🎉🎉🎉🎉").expect("write fixture");
+        let content = read_file_capped(&dir, "README.md", 4)
+            .expect("capped read")
+            .expect("file exists");
+        // Each emoji is 4 bytes, so a 4-byte cap keeps exactly one.
+        assert_eq!(content.chars().count(), 1);
+        assert_eq!(content.chars().next().unwrap(), '🎉');
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

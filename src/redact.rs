@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_long_hex_redaction() {
+    fn test_32_char_hex_is_redacted() {
         let result = redact(SENTINEL_LONG_HEX);
         assert!(
             result.text.contains("[REDACTED]"),

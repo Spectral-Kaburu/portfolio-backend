@@ -9,9 +9,17 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Language names to exclude from digest (non-code languages).
+/// Language names to exclude from the AI-visible language mix.
+///
+/// RUST NOTE: this must name EVERY non-code bucket that `languages.rs` can
+/// produce. `languages.rs` maps unmapped extensions to `"Other"`, and older
+/// facts files on disk may still carry `"Unknown"` from the round that used
+/// that name. Missing one lets its bytes enter the top-3 and renormalize the
+/// shares of the languages that are actually code.
 #[allow(dead_code)]
-const EXCLUDED_LANGUAGES: [&str; 6] = ["Other", "Markdown", "Text", "JSON", "TOML", "YAML"];
+const EXCLUDED_LANGUAGES: [&str; 7] = [
+    "Other", "Unknown", "Markdown", "Text", "JSON", "TOML", "YAML",
+];
 
 /// Maximum length for commit subjects in digest.
 #[allow(dead_code)]
@@ -399,13 +407,13 @@ mod tests {
             digest
                 .first_commit_at
                 .chars()
-                .all(|c| c.is_digit(10) || c == '-')
+                .all(|c| c.is_ascii_digit() || c == '-')
         );
         assert!(
             digest
                 .last_commit_at
                 .chars()
-                .all(|c| c.is_digit(10) || c == '-')
+                .all(|c| c.is_ascii_digit() || c == '-')
         );
     }
 
@@ -562,5 +570,161 @@ mod tests {
     fn test_build_digest_zero_cap_is_error() {
         let facts = Facts::new(vec![make_test_project()]);
         assert!(build_digest(&facts, 30, 0).is_err());
+    }
+
+    /// Stage 1 in isolation: only commits need shedding. The README must
+    /// survive untouched, proving the order is drop-oldest THEN shorten, and
+    /// that the OLDEST commit goes rather than an arbitrary one.
+    #[test]
+    fn test_stage_one_drops_oldest_commits_only() {
+        let mut project = make_test_project();
+        project.recent_commits.clear();
+        // Oldest first, like `git log` returns.
+        for i in 0..5 {
+            project.recent_commits.push(RecentCommit {
+                hash: format!("{:040x}", i),
+                at: Utc.with_ymd_and_hms(2024, 1, 1 + i, 12, 0, 0).unwrap(),
+                subject: format!("older commit number {}", i),
+                files_changed: 1,
+                insertions: 1,
+                deletions: 0,
+            });
+        }
+        let readme = "r".repeat(400);
+        project.readme_excerpt = Some(readme.clone());
+        let facts = Facts::new(vec![project]);
+
+        // Caps tighter than the full digest: stage one alone must fit them,
+        // so the README is never shortened here.
+        let uncapped = build_digest(&facts, 30, 10_000_000).expect("uncapped");
+        for delta in [50usize, 100, 300] {
+            let cap = uncapped.len() - delta;
+            let digest = build_digest(&facts, 30, cap).expect("stage one fits");
+            assert!(
+                digest.len() <= cap,
+                "cap {} exceeded: {}",
+                cap,
+                digest.len()
+            );
+            // The README is untouched while commits remain to shed.
+            assert_eq!(
+                facts.projects[0].readme_excerpt.as_deref(),
+                Some(readme.as_str())
+            );
+        }
+
+        // Stage two: a project with NO commits and a long README, so only the
+        // README can shrink.
+        let mut only_readme = make_test_project();
+        only_readme.recent_commits.clear();
+        only_readme.readme_excerpt = Some("z".repeat(3000));
+        let facts = Facts::new(vec![only_readme]);
+        let readme_cap = 900;
+        let digest = build_digest(&facts, 30, readme_cap).expect("stage two can fit");
+        assert!(digest.len() <= readme_cap);
+        assert!(
+            digest.contains(&"z".repeat(SHORTENED_README_CHARS)),
+            "the README should be shortened to the stage-two limit"
+        );
+        assert!(
+            !digest.contains(&"z".repeat(3000)),
+            "the original README must be gone"
+        );
+    }
+
+    /// Stage 3: when both steps are exhausted the digest still exceeds the
+    /// cap, the caller must get an error rather than an oversized body.
+    #[test]
+    fn test_stage_three_fails_when_cannot_shrink_enough() {
+        let mut project = make_test_project();
+        // Nothing to shed: no commits, and a README already at the limit.
+        project.recent_commits.clear();
+        project.readme_excerpt = Some("q".repeat(SHORTENED_README_CHARS));
+        let facts = Facts::new(vec![project]);
+
+        let err = build_digest(&facts, 30, 200).expect_err("cannot shrink further");
+        assert!(
+            err.contains("dropping"),
+            "stage-three error should say so: {}",
+            err
+        );
+    }
+
+    /// Shedding must not mutate the caller's Facts: a later call with a
+    /// generous cap must still see every commit.
+    #[test]
+    fn test_shedding_does_not_mutate_caller_facts() {
+        let mut project = make_test_project();
+        for i in 0..4 {
+            project.recent_commits.push(RecentCommit {
+                hash: format!("{:040x}", i),
+                at: Utc.with_ymd_and_hms(2024, 2, 1 + i, 12, 0, 0).unwrap(),
+                subject: format!("commit {}", i),
+                files_changed: 1,
+                insertions: 1,
+                deletions: 0,
+            });
+        }
+        let facts = Facts::new(vec![project]);
+        let before: Vec<String> = facts.projects[0]
+            .recent_commits
+            .iter()
+            .map(|c| c.subject.clone())
+            .collect();
+
+        let _ = build_digest(&facts, 30, 10).expect_err("tiny cap fails after shrinking");
+
+        let after: Vec<String> = facts.projects[0]
+            .recent_commits
+            .iter()
+            .map(|c| c.subject.clone())
+            .collect();
+        assert_eq!(before, after, "the caller's facts must be untouched");
+    }
+
+    /// Language bytes for an unknown language must never reappear in the
+    /// AI-visible mix, whatever their size (A-017/A-042 regression).
+    #[test]
+    fn test_unknown_language_bytes_never_reach_the_digest() {
+        let mut project = make_test_project();
+        project.languages.push(Language {
+            name: "Unknown".to_string(),
+            bytes: 10_000_000,
+            share: 0.9,
+        });
+        project.languages.push(Language {
+            name: "Other".to_string(),
+            bytes: 5_000_000,
+            share: 0.4,
+        });
+        let facts = Facts::new(vec![project]);
+
+        let digest_str = build_digest(&facts, 30, 1_000_000).expect("digest builds");
+        // The digest is a JSON array whose items are per-project JSON *strings*,
+        // so each item must be parsed again to reach its fields.
+        let items: Vec<String> =
+            serde_json::from_str(&digest_str).expect("digest is an array of strings");
+        assert_eq!(items.len(), 1);
+        let project: serde_json::Value =
+            serde_json::from_str(&items[0]).expect("per-project JSON parses");
+        let languages = project["languages"].as_array().expect("languages array");
+        let names: Vec<&str> = languages
+            .iter()
+            .filter_map(|l| l["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"Unknown"),
+            "an unknown language must not reach the AI, got {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&"Other"),
+            "the Other bucket must not reach the AI, got {:?}",
+            names
+        );
+
+        // And the surviving top-3 still renormalise to 1.0.
+        let shares: f64 = languages.iter().filter_map(|l| l["share"].as_f64()).sum();
+        assert!((shares - 1.0).abs() < 0.001, "shares renormalise to 1.0");
     }
 }

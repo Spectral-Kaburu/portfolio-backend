@@ -140,16 +140,15 @@ impl Facts {
     }
 }
 
-/// RUST NOTE: Timestamp parsing is strict; malformed RFC 3339 timestamps will
-/// fail deserialization with an error. This ensures data integrity for facts.json
-/// produced by the scanner. Lenient parsing (e.g., accepting "invalid" formats)
-/// is intentionally not supported to prevent silent data corruption.
+// RUST NOTE: Timestamp parsing is strict; malformed RFC 3339 timestamps will
+// fail deserialization with an error. This ensures data integrity for facts.json
+// produced by the scanner. Lenient parsing (e.g., accepting "invalid" formats)
+// is intentionally not supported to prevent silent data corruption.
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Datelike;
-    use serde_json;
 
     /// Test that valid RFC 3339 timestamps deserialize correctly.
     #[test]

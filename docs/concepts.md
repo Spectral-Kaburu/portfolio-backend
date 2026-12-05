@@ -39,6 +39,11 @@ This document maps Rust concepts to the files where they are introduced or heavi
 | JSON Schema Validation for AI Output | `src/enrich.rs`, `schemas/enriched.schema.json` |
 | Mock HTTP Server Testing | `tests/ai_client_tests.rs` |
 | Retry Logic with Exponential Backoff | `src/ai_client.rs` |
+
+## M3 (Review)
+
+| Concept | Files |
+|---------|-------|
 | Enums as State Machines (exhaustive `match`) | `src/model.rs`, `src/decisions.rs` |
 | Pure Core / Thin Shell (testable interactive code) | `src/decisions.rs`, `src/review_ui.rs` |
 | Closures as Injected Dependencies | `src/decisions.rs` |

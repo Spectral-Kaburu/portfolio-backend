@@ -3,7 +3,7 @@
 //! RUST NOTE: Uses std::net::TcpListener for in-process mock server.
 //! Tests run synchronously without external network calls.
 
-use portfolio_engine::ai_client::{ChatClient, ChatMessage, ChatRequest, HttpChatClient, Throttle};
+use portfolio_engine::ai_client::{ChatMessage, ChatRequest, HttpChatClient, Throttle};
 use portfolio_engine::config::AiConfig;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -90,16 +90,22 @@ fn test_retry_logic_429_then_500_then_success() {
         ),
     ];
 
-    let server_thread = thread::spawn(move || {
+    // The handle is dropped, not joined: run_mock_server loops on
+    // `listener.incoming()` and is deliberately left running for the rest of
+    // the test, so joining would block forever. The thread itself is still
+    // owned here and dies with the process.
+    drop(thread::spawn(move || {
         run_mock_server(listener, responses, request_count_clone);
-    });
+    }));
 
     thread::sleep(Duration::from_millis(10));
 
-    let mut config = AiConfig::default();
-    config.base_url = format!("http://127.0.0.1:{}", port);
-    config.max_retries = 3;
-    config.requests_per_minute = 100;
+    let config = AiConfig {
+        base_url: format!("http://127.0.0.1:{}", port),
+        max_retries: 3,
+        requests_per_minute: 100,
+        ..Default::default()
+    };
 
     let client = HttpChatClient::new(&config).expect("Failed to create client");
 
@@ -145,15 +151,21 @@ fn test_401_stops_immediately() {
     let port = local_addr.port();
 
     let responses = vec![make_error_response(401)];
-    let server_thread = thread::spawn(move || {
+    // The handle is dropped, not joined: run_mock_server loops on
+    // `listener.incoming()` and is deliberately left running for the rest of
+    // the test, so joining would block forever. The thread itself is still
+    // owned here and dies with the process.
+    drop(thread::spawn(move || {
         run_mock_server(listener, responses, request_count_clone);
-    });
+    }));
 
     thread::sleep(Duration::from_millis(10));
 
-    let mut config = AiConfig::default();
-    config.base_url = format!("http://127.0.0.1:{}", port);
-    config.requests_per_minute = 100;
+    let config = AiConfig {
+        base_url: format!("http://127.0.0.1:{}", port),
+        requests_per_minute: 100,
+        ..Default::default()
+    };
 
     let client = HttpChatClient::new(&config).expect("Failed to create client");
 
@@ -200,15 +212,21 @@ fn test_404_suggests_ai_models() {
     let port = local_addr.port();
 
     let responses = vec![make_error_response(404)];
-    let server_thread = thread::spawn(move || {
+    // The handle is dropped, not joined: run_mock_server loops on
+    // `listener.incoming()` and is deliberately left running for the rest of
+    // the test, so joining would block forever. The thread itself is still
+    // owned here and dies with the process.
+    drop(thread::spawn(move || {
         run_mock_server(listener, responses, request_count_clone);
-    });
+    }));
 
     thread::sleep(Duration::from_millis(10));
 
-    let mut config = AiConfig::default();
-    config.base_url = format!("http://127.0.0.1:{}", port);
-    config.requests_per_minute = 100;
+    let config = AiConfig {
+        base_url: format!("http://127.0.0.1:{}", port),
+        requests_per_minute: 100,
+        ..Default::default()
+    };
 
     let client = HttpChatClient::new(&config).expect("Failed to create client");
 
@@ -281,15 +299,21 @@ fn test_no_real_network_calls() {
         200,
         r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}"#,
     )];
-    let server_thread = thread::spawn(move || {
+    // The handle is dropped, not joined: run_mock_server loops on
+    // `listener.incoming()` and is deliberately left running for the rest of
+    // the test, so joining would block forever. The thread itself is still
+    // owned here and dies with the process.
+    drop(thread::spawn(move || {
         run_mock_server(listener, responses, request_count_clone);
-    });
+    }));
 
     thread::sleep(Duration::from_millis(10));
 
-    let mut config = AiConfig::default();
-    config.base_url = format!("http://127.0.0.1:{}", port);
-    config.requests_per_minute = 100;
+    let config = AiConfig {
+        base_url: format!("http://127.0.0.1:{}", port),
+        requests_per_minute: 100,
+        ..Default::default()
+    };
 
     let client = HttpChatClient::new(&config).expect("Failed to create client");
 
@@ -329,15 +353,21 @@ fn test_successful_chat() {
         200,
         r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"Hello, world!"}}]}"#,
     )];
-    let server_thread = thread::spawn(move || {
+    // The handle is dropped, not joined: run_mock_server loops on
+    // `listener.incoming()` and is deliberately left running for the rest of
+    // the test, so joining would block forever. The thread itself is still
+    // owned here and dies with the process.
+    drop(thread::spawn(move || {
         run_mock_server(listener, responses, request_count_clone);
-    });
+    }));
 
     thread::sleep(Duration::from_millis(10));
 
-    let mut config = AiConfig::default();
-    config.base_url = format!("http://127.0.0.1:{}", port);
-    config.requests_per_minute = 100;
+    let config = AiConfig {
+        base_url: format!("http://127.0.0.1:{}", port),
+        requests_per_minute: 100,
+        ..Default::default()
+    };
 
     let client = HttpChatClient::new(&config).expect("Failed to create client");
 

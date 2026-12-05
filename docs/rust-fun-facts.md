@@ -115,6 +115,8 @@ let hash = hasher.finalize(); // Always same 32 bytes, same order, everywhere
 Unlike `std::collections::hash_map::DefaultHasher` (randomized per process for DoS protection), cryptographic hashes are stable. Same input → same output forever, across architectures, OSes, Rust versions. Perfect for cache keys.
 ---
 
+## M3 Facts
+
 ## Fact 12: `Option` Implements `Ord` With `None` *Less Than* `Some`
 
 ```rust

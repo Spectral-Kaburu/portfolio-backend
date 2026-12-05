@@ -232,14 +232,20 @@ fn main() -> Result<()> {
             }
         }
         Commands::Ai {
-            command: AiCommands::Models { config, role },
+            command:
+                AiCommands::Models {
+                    config: config_path,
+                    role,
+                },
         } => {
-            let config = config::Config::load(&config)
-                .with_context(|| format!("Failed to load config from {}", config.display()))?;
+            let config = config::Config::load(&config_path)
+                .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
             if role == "review" {
-                review_ai::run_ai_models_review(&config).context("AI models review failed")?;
+                review_ai::run_ai_models_review(&config, &config_path)
+                    .context("AI models review failed")?;
             } else if role == "enrich" {
-                enrich::run_ai_models_enrich(&config).context("AI models enrich failed")?;
+                enrich::run_ai_models_enrich(&config, &config_path)
+                    .context("AI models enrich failed")?;
             } else {
                 anyhow::bail!("Unknown role: {}. Use 'enrich' or 'review'", role);
             }
@@ -303,9 +309,9 @@ fn main() -> Result<()> {
             command:
                 Some(ReviewCommands::Run {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     project,
                     no_ai,
                     dry_run,
@@ -316,13 +322,19 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            let outcome = review_checks::run_review(
+            let paths = review_checks::ReviewPaths {
+                draft,
+                facts,
+                overrides,
+            };
+            let outcome = review_checks::run_review_with_paths(
                 &config,
                 no_ai,
                 dry_run,
                 force,
                 allow_same_model,
                 project.as_deref(),
+                &paths,
             )
             .context("Review run failed")?;
             if outcome == review_checks::RunReviewOutcome::ReviewerFailed {
@@ -377,12 +389,13 @@ fn main() -> Result<()> {
                 format!("Failed to read overrides from {}", overrides.display())
             })?;
 
-            review_ui::run_interactive_loop(
+            review_ui::run_interactive_loop_with_path(
                 &report,
                 &draft,
                 &mut overrides_state,
                 &facts,
                 &config.review,
+                &overrides,
             )
             .context("Interactive review failed")?;
 
@@ -414,36 +427,36 @@ fn main() -> Result<()> {
             command:
                 Some(ReviewCommands::Narrative {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     dry_run,
-                    force: _,
+                    force,
                 }),
             ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            // TODO(w9-narr): the narrative worker lands a 7-arg
-            // run_narrative_review; this temporary 2-arg call keeps the binary
-            // building until it is merged. Remove this call entirely.
-            narrative::run_narrative_review(&config.review, dry_run)
-                .context("Narrative review failed")?;
+            narrative::run_narrative_review_with_paths(
+                &config, &facts, &draft, &overrides, dry_run, force, false,
+            )
+            .context("Narrative review failed")?;
         }
         Commands::Review {
             command:
                 Some(ReviewCommands::Export {
                     config,
-                    facts: _,
-                    draft: _,
-                    overrides: _,
+                    facts,
+                    draft,
+                    overrides,
                     output,
                 }),
             ..
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            export::run_export(&config.review, &output).context("Review export failed")?;
+            export::run_export_with_paths(&config.review, &draft, &overrides, &facts, &output)
+                .context("Review export failed")?;
         }
     }
 

@@ -66,11 +66,12 @@ impl Cache {
     /// Generate cache key from digest + prompt_version + model.
     pub fn make_key(digest: &str, prompt_version: &str, model: &str) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"|");
-        hasher.update(prompt_version.as_bytes());
-        hasher.update(b"|");
-        hasher.update(model.as_bytes());
+        // RUST NOTE: length-prefixing each byte string keeps field boundaries
+        // unambiguous even when a field contains a delimiter such as `|`.
+        for part in [digest, prompt_version, model] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
         format!("{:x}", hasher.finalize())
     }
 
@@ -99,6 +100,13 @@ mod tests {
         let key3 = Cache::make_key("digest", "v1", "model-b");
         assert_ne!(key1, key2);
         assert_ne!(key1, key3);
+    }
+
+    #[test]
+    fn test_make_key_cannot_collide_on_field_boundaries() {
+        let left = Cache::make_key("a|b", "c", "d");
+        let right = Cache::make_key("a", "b|c", "d");
+        assert_ne!(left, right);
     }
 
     #[test]
@@ -145,5 +153,84 @@ mod tests {
         assert!(entry_path.exists());
         let content = std::fs::read_to_string(&entry_path).unwrap();
         let _: CacheEntry = serde_json::from_str(&content).unwrap();
+    }
+
+    /// A cached response really does persist to disk as one file per key, so
+    /// a second `enrich`/`review run` on unchanged input hits the cache
+    /// instead of re-sending the request (M3 acceptance criterion 15).
+    #[test]
+    fn test_cache_persists_as_one_file_per_key() {
+        let dir = tempdir().unwrap();
+        let mut cache = Cache::new(dir.path()).unwrap();
+
+        let key = Cache::make_key("digest text", "1.0", "model-a");
+        cache
+            .set(
+                key.clone(),
+                CacheEntry {
+                    output: "{\"ok\":true}".to_string(),
+                    hit: false,
+                },
+            )
+            .unwrap();
+
+        // The entry is a JSON file named by the key: inspectable and portable,
+        // not a binary blob.
+        let path = cache.entry_path(&key);
+        assert!(path.exists(), "entry must be written to {}", path.display());
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .all(|e| e.path().extension().is_some_and(|x| x == "json")),
+            "only JSON entry files belong in the cache dir"
+        );
+    }
+
+    /// Every part of the key must change the key: the text, the prompt
+    /// version and the model. If any one were ignored, an edited prompt or a
+    /// switched model would silently reuse the previous answer.
+    #[test]
+    fn test_cache_key_changes_with_each_component() {
+        let base = Cache::make_key("digest", "1.0", "model-a");
+        assert_ne!(
+            base,
+            Cache::make_key("digest edited", "1.0", "model-a"),
+            "changed text must invalidate"
+        );
+        assert_ne!(
+            base,
+            Cache::make_key("digest", "2.0", "model-a"),
+            "changed prompt version must invalidate"
+        );
+        assert_ne!(
+            base,
+            Cache::make_key("digest", "1.0", "model-b"),
+            "changed model must invalidate"
+        );
+    }
+
+    /// The key file name must not let a digest's content choose a directory:
+    /// a digest is attacker-adjacent text, and a hex digest cannot contain a
+    /// path separator, so the entry stays inside the cache dir.
+    #[test]
+    fn test_cache_key_never_escapes_the_cache_dir() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        // Deliberately nasty input: the key must stay a hex digest.
+        let key = Cache::make_key("../../etc/passwd", "1.0", "m");
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(cache.entry_path(&key).starts_with(dir.path()));
+    }
+
+    /// A corrupt or unreadable entry file is a miss, not a panic: the caller
+    /// then simply re-sends the request.
+    #[test]
+    fn test_cache_corrupt_entry_is_a_miss() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        let key = Cache::make_key("digest", "1.0", "model-a");
+        std::fs::write(cache.entry_path(&key), "{ not json").unwrap();
+        assert!(cache.get(&key).is_none(), "garbage must read as a miss");
     }
 }

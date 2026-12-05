@@ -32,10 +32,10 @@ that forgot it — which is exactly what you want, because every one of those
 sites needs a decision about the new state.
 
 **Where it appears:**
-- `src/model.rs:228-236` — `Decision` enum: `Pending`, `Approved`, `Hidden`, `Stale`
-- `src/model.rs:136-143` — `Severity` enum: `Error`, `Warning`
-- `src/decisions.rs:32-58` — `effective_decision`, an exhaustive `match` over the four states
-- `src/decisions.rs:59-63` — `is_stale`, a one-line wrapper over that match
+- `src/model.rs:240-248` — `Decision` enum: `Pending`, `Approved`, `Hidden`, `Stale`
+- `src/model.rs:137-143` — `Severity` enum: `Error`, `Warning`
+- `src/decisions.rs:138-164` — `effective_decision`, an exhaustive `match` over the four states
+- `src/decisions.rs:167-169` — `is_stale`, a one-line wrapper over that match
 
 The interesting case is `Approved`: it is only really approved when the stored
 hash still matches the current text. So "approved" splits into `Approved` and
@@ -70,11 +70,11 @@ test it is to drive a fake TUI — and nobody does that. The spec's criterion 7
 idea written as a requirement.
 
 **Where it appears:**
-- `src/decisions.rs:66-73` — `apply_approve`: takes `Overrides`, returns `Overrides`, no I/O
-- `src/decisions.rs:76-89` — `apply_approve_with_suggestion`
-- `src/decisions.rs:92-114` — `apply_edit`, which takes a `code_checks_fn` closure instead of calling the checker itself, so the "re-check and block on errors" rule is testable without a draft on disk
-- `src/decisions.rs:116-122` — `apply_hide`; `:125-128` — `apply_skip` returns the input unchanged
-- `src/review_ui.rs:10-17` — `run_interactive_loop` is the shell; its job is to print a project, call one of the pure functions, save, and continue
+- `src/decisions.rs:172-178` — `apply_approve`: takes `Overrides`, returns `Overrides`, no I/O
+- `src/decisions.rs:181-193` — `apply_approve_with_suggestion`
+- `src/decisions.rs:196-217` — `apply_edit`, which takes a `code_checks_fn` closure instead of calling the checker itself, so the "re-check and block on errors" rule is testable without a draft on disk
+- `src/decisions.rs:220-224` — `apply_hide`; `:228-230` — `apply_skip` returns the input unchanged
+- `src/review_ui.rs:310` — `run_interactive_loop_with_path` is the shell; its job is to print a project, offer typed actions, call a pure function, save, and continue
 
 Note the pattern in `apply_edit`: the function needs to know "does this text
 have errors?" but must not depend on the checker. So it accepts
@@ -107,9 +107,9 @@ also be a second place for the key to leak. The trait is what makes "swap the
 real client for a mock" a one-line change in a test.
 
 **Where it appears:**
-- `src/review_ai.rs:132-179` — `call_reviewer` takes `&HttpChatClient` and goes through the same `client.chat_sync` path `enrich` uses, so retries and throttling are shared
-- `src/review_ai.rs:182-205` — `validate_ai_response_with_retry`, the one repair retry from the spec
-- `tests/ai_client_tests.rs` — the M2 mock server, reused for every M3 reviewer test; criterion 18 ("no test uses the real network") is satisfied by this reuse
+- `src/review_ai.rs:279-328` — `call_reviewer` takes `&HttpChatClient` and goes through the same `client.chat_sync` path `enrich` uses, so retries and throttling are shared
+- `src/review_ai.rs:331` — `validate_ai_response_with_retry`, the one repair retry from the spec
+- `tests/ai_client_tests.rs` and the mock-server tests in `src/review_ai.rs` — local-only HTTP fixtures; criterion 18 ("no test uses the real network") is satisfied by this reuse
 
 **Try breaking this:**
 ```rust
@@ -137,10 +137,10 @@ hashes use `sha2`, which is stable across platforms and releases. The same fix
 was applied to the repo-id fallback in `scan.rs`.
 
 **Where it appears:**
-- `src/export.rs:213-219` — `compute_text_hash`, `sha2::Sha256` over the text bytes
-- `src/decisions.rs:62-68` — `effective_decision` re-hashes the published text and compares to `approved_hash`; a mismatch is `Stale`
-- `src/decisions.rs:66-73` — `apply_approve` writes that hash at approval time
-- `src/cache.rs:66-75` — `make_key` hashes digest + prompt version + model, so a changed model or prompt invalidates the cache the same way a changed text invalidates an approval
+- `src/export.rs:226-231` — `compute_text_hash`, `sha2::Sha256` over the text bytes
+- `src/decisions.rs:138-164` — `effective_decision` re-hashes the published text and compares to `approved_hash`; a mismatch is `Stale`
+- `src/decisions.rs:172-178` — `apply_approve` writes that hash at approval time
+- `src/cache.rs:67-76` — `make_key` length-prefixes and hashes digest + prompt version + model, so a changed model or prompt invalidates the cache without delimiter ambiguity
 
 This is the mechanism behind the spec's "hash-bound approvals: regenerated text
 can never be published unreviewed."
@@ -165,15 +165,16 @@ empties out. The failure is quiet and total — which is the worst kind.
 
 **Why Rust works this way:** A plain `text.contains("api")` has false positives
 ("rapid", "therapy"). Rust's `regex` crate gives `\b` word boundaries and the
-`(?i)` case-insensitive flag, with no catastrophic backtracking. The
-Unicode pitfall: `\b` is defined for ASCII word characters, so a term adjacent
-to a non-ASCII letter (say "café") may not produce the boundary you expect.
-The checks therefore treat a hit as advisory, never as proof.
+`(?i)` case-insensitive flag, with no catastrophic backtracking. The Unicode
+pitfall is that both features are Unicode-aware: word boundaries follow Unicode
+word characters, and case folding is not a one-byte ASCII mapping. Terms made
+mostly of punctuation or emoji, or text with composed versus decomposed accents,
+need tests based on the owner's real wording rather than ASCII intuition.
 
 **Where it appears:**
-- `src/review_checks.rs:16-27` — the compiled-once `lazy_static` regexes, with `(?i)` on the hex and key-like patterns
-- `src/review_checks.rs:96-118` — jargon and deny-term matching over the overview, claims and related names
-- `src/review_checks.rs:213-244` — `is_evidence_ref`: the same hex regex must *not* fire on `commit:abc123def456`, because that is a citation, not prose. This is the word-boundary rule used in reverse: the `kind:value` prefix tells the lint to look away.
+- `src/review_checks.rs:22-40` — `word_boundary_regex` and the compiled-once `lazy_static` patterns
+- `src/review_checks.rs:72-140` — deny-term and jargon matching over the overview, claims and related names
+- `src/review_checks.rs:335-361` — `is_evidence_ref`: the same hex regex must *not* fire on `commit:abc123def456`, because that is a citation, not prose. The `kind:value` prefix tells the lint to look away.
 
 Deny terms deserve a note: they are the owner's private words and are checked
 in code only. They are never sent to any API, which is why `deny_terms` is
@@ -203,8 +204,8 @@ the orders are equal — `then_with` rather than `then`, because the closure is
 only evaluated when the first comparison was a tie.
 
 **Where it appears:**
-- `src/export.rs:60-76` — the first sort, which builds the set of exported names
-- `src/export.rs:85-100` — the second sort, which emits the projects in that order
+- `src/export.rs:58-69` — the first sort, which builds the set of exported names
+- `src/export.rs:87-99` — the second sort, which emits the projects in that order
 
 Note that the sort happens twice with identical comparators: once to compute
 which projects are exported (so `related` can be filtered), once to emit. The
@@ -235,9 +236,9 @@ keeps the original text and lets you touch one key, so `to_string()`
 reproduces the file byte for byte except where you edited.
 
 **Where it appears:**
-- `src/pickers.rs` — the first use: `ai select` writes `ai = true` into
+- `src/pickers.rs:107` — `save_selection`: `ai select` writes `ai = true` into
   `overrides.toml` and must not flatten the rest of the owner's file
-- `src/decisions.rs` — `save_overrides`, the same rule for `decision`,
+- `src/decisions.rs:88-135` — `save_overrides`, the same rule for `decision`,
   `approved_hash`, `overview`, `featured`, `status`, `order` and the
   `[narrative]` keys
 
@@ -271,13 +272,13 @@ still used for the failures that really are terminal — a missing draft file, a
 unparseable JSON line.
 
 **Where it appears:**
-- `src/review_checks.rs:34-166` — `check_project` builds `checks` with `push`
-  throughout and returns the vector; the spec's "Checks collect all problems;
-  they do not stop at the first" is this signature
-- `src/review_checks.rs:587` — the `related_dangling` check is pushed on after
+- `src/review_checks.rs:44-177` — `check_project` builds `checks` with `push`
+  and `extend` throughout and returns the vector; the spec's "Checks collect
+  all problems; they do not stop at the first" is this signature
+- `src/review_checks.rs:698-709` — the `related_dangling` check is pushed on after
   `check_project` returns, because it needs the whole draft's name list that
   `check_project` does not have; the two-stage push keeps both functions simple
-- `src/review_checks.rs` — `prose_lint_checks` is called once per claim and each
+- `src/review_checks.rs:364` — `prose_lint_checks` is called once per claim and each
   call extends the same vector
 
 `checks.extend(...)` rather than `for c in x { checks.push(c) }` is the idiom:
@@ -306,24 +307,24 @@ what enforces the rule.
 cargo build
 
 # Run the code checks with no network call
-cargo run -- review-run --no-ai
+cargo run -- review run --no-ai
 
 # Review one project, by name
-cargo run -- review-run --project my-project --no-ai
+cargo run -- review run --project my-project --no-ai
 
 # See exactly what the reviewer would be sent, sending nothing
-cargo run -- review-run --dry-run
+cargo run -- review run --dry-run
 
 # Full review run (the review model must differ from the AI model)
-cargo run -- review-run
+cargo run -- review run
 
 # Override the same-model refusal when you really mean it
-cargo run -- review-run --allow-same-model
+cargo run -- review run --allow-same-model
 
 # The interactive loop, then the status table, then the export
 cargo run -- review
-cargo run -- review-status
-cargo run -- review-export
+cargo run -- review status
+cargo run -- review export
 ```
 
 ## Summary
