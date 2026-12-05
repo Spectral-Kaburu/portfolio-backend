@@ -235,10 +235,10 @@ cargo run -- scan
 cargo run -- enrich --dry-run
 
 # Select projects for enrichment
-cargo run -- ai-select
+cargo run -- ai select
 
 # List available AI models
-cargo run -- ai-models
+cargo run -- ai models
 
 # Full enrichment (requires NVIDIA_API_KEY env var)
 cargo run -- enrich
