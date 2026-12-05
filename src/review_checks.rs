@@ -173,10 +173,6 @@ pub fn check_project(
         checks.extend(prose_lint_checks(&claim.text, &format!("claim {}", i)));
     }
 
-    // related_dangling: related name not a project in the draft
-    // This needs the full draft projects list - would be checked at a higher level
-    // placeholder: actual implementation needs draft context
-
     // uncovered_content: number or capitalized word in overview not in claims or project name
     checks.extend(uncovered_content_checks(overview));
 
