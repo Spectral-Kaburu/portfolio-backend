@@ -116,7 +116,7 @@ fn test_retry_logic_429_then_500_then_success() {
             content: "hello".to_string(),
         }],
         temperature: 0.7,
-        max_tokens: 100,
+        max_tokens: Some(100),
     };
 
     let result = client.chat_sync(&request);
@@ -176,7 +176,7 @@ fn test_401_stops_immediately() {
             content: "hello".to_string(),
         }],
         temperature: 0.7,
-        max_tokens: 100,
+        max_tokens: Some(100),
     };
 
     let result = client.chat_sync(&request);
@@ -237,7 +237,7 @@ fn test_404_suggests_ai_models() {
             content: "hello".to_string(),
         }],
         temperature: 0.7,
-        max_tokens: 100,
+        max_tokens: Some(100),
     };
 
     let result = client.chat_sync(&request);
@@ -321,7 +321,7 @@ fn test_no_real_network_calls() {
         model: "test".to_string(),
         messages: vec![],
         temperature: 0.0,
-        max_tokens: 1,
+        max_tokens: Some(1),
     };
 
     let _ = client.chat_sync(&request);
@@ -378,7 +378,7 @@ fn test_successful_chat() {
             content: "test".to_string(),
         }],
         temperature: 0.7,
-        max_tokens: 100,
+        max_tokens: Some(100),
     };
 
     let result = client.chat_sync(&request);

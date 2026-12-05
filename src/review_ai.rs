@@ -87,7 +87,7 @@ fn probe_model(client: &HttpChatClient, model: &str) -> Result<bool> {
             content: "test".to_string(),
         }],
         temperature: 0.0,
-        max_tokens: 1,
+        max_tokens: Some(1),
     };
     match client.chat_sync(&request) {
         Ok(_) => Ok(true),
@@ -157,7 +157,7 @@ pub fn build_reviewer_request(
         model: config.model.clone(),
         messages,
         temperature: 0.2,
-        max_tokens: 1500,
+        max_tokens: Some(1500),
     }
 }
 

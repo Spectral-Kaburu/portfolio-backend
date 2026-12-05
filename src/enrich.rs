@@ -221,7 +221,7 @@ fn build_enrichment_request(
         model: config.model.clone(),
         messages,
         temperature: config.temperature,
-        max_tokens: config.max_tokens,
+        max_tokens: Some(config.max_tokens),
     }
 }
 
@@ -530,7 +530,7 @@ fn probe_enrich_model(client: &HttpChatClient, model: &str) -> Result<bool> {
             content: "test".to_string(),
         }],
         temperature: 0.0,
-        max_tokens: 1,
+        max_tokens: Some(1),
     };
     match client.chat_sync(&request) {
         Ok(_) => Ok(true),

@@ -25,7 +25,8 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub temperature: f64,
-    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 /// Chat completion choice.
@@ -345,7 +346,7 @@ impl ChatClient for HttpChatClient {
                         content: "test".to_string(),
                     }],
                     temperature: 0.0,
-                    max_tokens: 1,
+                    max_tokens: Some(1),
                 };
 
                 match self.chat(&request).await {
@@ -361,6 +362,22 @@ impl ChatClient for HttpChatClient {
 mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
+
+    #[test]
+    fn request_omits_an_unset_token_cap() {
+        let request = ChatRequest {
+            model: "writer".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hello".to_string(),
+            }],
+            temperature: 0.2,
+            max_tokens: None,
+        };
+
+        let json = serde_json::to_value(request).unwrap();
+        assert!(json.get("max_tokens").is_none());
+    }
 
     #[test]
     fn test_throttle_calculate_wait_no_wait() {

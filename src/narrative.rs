@@ -150,7 +150,7 @@ Rules:
         model: config.model.clone(),
         messages,
         temperature: 0.2,
-        max_tokens: 1500,
+        max_tokens: Some(1500),
     }
 }
 
