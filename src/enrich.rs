@@ -217,11 +217,15 @@ fn build_enrichment_request(
         content: user_content,
     });
 
+    // RUST NOTE: `max_tokens` is `None`, so the field is left out of the JSON
+    // body entirely (`skip_serializing_if` in `ChatRequest`). The provider then
+    // caps the reply with its own model limit, which changes with the model
+    // instead of being pinned to one number in this repo's config.
     ChatRequest {
         model: config.model.clone(),
         messages,
         temperature: config.temperature,
-        max_tokens: Some(config.max_tokens),
+        max_tokens: None,
     }
 }
 
@@ -670,6 +674,9 @@ mod tests {
         assert_eq!(request.messages.len(), 2);
         assert_eq!(request.messages[0].role, "system");
         assert_eq!(request.messages[1].role, "user");
+        // No token cap: `None` is dropped by `skip_serializing_if`, so the
+        // provider applies its own model limit rather than this repo's.
+        assert_eq!(request.max_tokens, None);
     }
 
     #[test]
