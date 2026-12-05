@@ -7,6 +7,31 @@ use crate::model::{AiReviewResult, ReviewCheck, Verdict};
 use anyhow::{Context, Result};
 use std::path::Path;
 
+/// What the picker loop does once a probe has finished.
+///
+/// RUST NOTE: the decision is a pure function on purpose. The retry policy is
+/// the part worth testing, and this function has no terminal, no network and no
+/// filesystem, so its tests are deterministic.
+enum ReviewProbeOutcome {
+    /// The model answered: save it to `[review] model` and stop asking.
+    Chosen,
+    /// The model stayed silent: say why, write nothing, and ask again.
+    Retry(String),
+}
+
+/// Decide what a finished probe means for the review model.
+fn review_probe_outcome(model: &str, answered: bool) -> ReviewProbeOutcome {
+    if answered {
+        ReviewProbeOutcome::Chosen
+    } else {
+        ReviewProbeOutcome::Retry(format!(
+            "Model '{}' did not answer its probe. Pick another model below, or \
+             press Esc to cancel — nothing was saved.",
+            model
+        ))
+    }
+}
+
 /// Run AI models command for review role.
 ///
 /// Lists the models the configured endpoint offers, lets the owner pick one,
@@ -14,8 +39,12 @@ use std::path::Path;
 /// choice to `[review] model` in `config.toml`.
 ///
 /// The save is format-preserving (`toml_edit`), so comments, key order and
-/// every other key in the file survive. A failed probe writes nothing: a
-/// reviewer model that cannot answer is worse than an unset one.
+/// every other key in the file survive. Pick and probe repeat until a model
+/// answers: a failed probe writes nothing, and the picker comes back so the
+/// owner can try another model without restarting the command.
+// RUST NOTE: `loop` here is not a busy wait — each pass blocks on the terminal
+// or on the network. The two ways out are a saved model and a cancelled picker
+// (`interact()` reports Esc as an error).
 pub fn run_ai_models_review(config: &crate::config::Config, config_path: &Path) -> Result<()> {
     let client = HttpChatClient::new(&config.ai)?;
 
@@ -36,43 +65,47 @@ pub fn run_ai_models_review(config: &crate::config::Config, config_path: &Path) 
         println!("  {}{}", model, marker);
     }
 
-    let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("Pick the reviewer model")
-        .items(&models)
-        .default(0)
-        .interact()
-        .context("Model picker failed (is a terminal attached?)")?;
+    loop {
+        let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
+            .with_prompt("Pick the reviewer model")
+            .items(&models)
+            .default(0)
+            .interact()
+            .context("Model picker failed (is a terminal attached?)")?;
 
-    let chosen = &models[selection];
+        let chosen = &models[selection];
 
-    // The reviewer must not be the writer: the whole point is a second opinion
-    // from a different family. Warn, but let the owner keep the choice.
-    if chosen == &config.ai.model {
-        println!(
-            "Note: this is the same model as `[ai] model`. A different model \
-             decorrelates blind spots; you can pass --allow-same-model to use it anyway."
-        );
+        // The reviewer must not be the writer: the whole point is a second
+        // opinion from a different family. Warn, but let the owner keep the
+        // choice.
+        if chosen == &config.ai.model {
+            println!(
+                "Note: this is the same model as `[ai] model`. A different model \
+                 decorrelates blind spots; you can pass --allow-same-model to use it anyway."
+            );
+        }
+
+        println!("\nProbing model: {}", chosen);
+        let answered = probe_model(&client, chosen)?;
+        println!("Probe: {}", if answered { "ok" } else { "no answer" });
+
+        match review_probe_outcome(chosen, answered) {
+            ReviewProbeOutcome::Chosen => {
+                save_review_model(config_path, chosen)?;
+                println!(
+                    "Saved review model '{}' to {} ([review] model)",
+                    chosen,
+                    config_path.display()
+                );
+                return Ok(());
+            }
+            ReviewProbeOutcome::Retry(reason) => {
+                // Nothing was written: the picker is shown again so the owner
+                // can try another model without restarting the command.
+                println!("{}", reason);
+            }
+        }
     }
-
-    println!("\nProbing model: {}", chosen);
-    let model = probe_model(&client, chosen)?;
-    println!("Probe: {}", if model { "ok" } else { "no answer" });
-
-    if !model {
-        anyhow::bail!(
-            "Model '{}' did not answer its probe. Run `ai models --role review` again to pick another.",
-            chosen
-        );
-    }
-
-    save_review_model(config_path, chosen)?;
-    println!(
-        "Saved review model '{}' to {} ([review] model)",
-        chosen,
-        config_path.display()
-    );
-
-    Ok(())
 }
 
 /// Send the probe request the picker uses to decide a model works.
@@ -1840,6 +1873,54 @@ deny_terms = ["private-word"]
     /// server thread, so a test that inspects bodies immediately can race it.
     fn settle() {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    //! `ai models --role review` retry policy: the pure decision under the
+    //! picker loop. No terminal, network or filesystem is involved, so these
+    //! tests are deterministic.
+    use super::*;
+
+    /// A model that answered stops the loop: the choice is saved, not retried.
+    #[test]
+    fn an_answered_probe_selects_the_model() {
+        assert!(matches!(
+            review_probe_outcome("reviewer-model-a", true),
+            ReviewProbeOutcome::Chosen
+        ));
+    }
+
+    /// A silent model sends the picker round again with a message that names
+    /// the model, explains what happened and how to leave.
+    #[test]
+    fn a_silent_probe_retries_and_explains_itself() {
+        match review_probe_outcome("reviewer-model-b", false) {
+            ReviewProbeOutcome::Retry(message) => {
+                assert!(
+                    message.contains("reviewer-model-b"),
+                    "name the model that failed: {}",
+                    message
+                );
+                assert!(
+                    message.contains("did not answer"),
+                    "explain the probe failure: {}",
+                    message
+                );
+                assert!(
+                    message.contains("Esc"),
+                    "tell the owner the picker can be cancelled: {}",
+                    message
+                );
+                assert!(
+                    message.contains("nothing was saved"),
+                    "promise that no config write happened: {}",
+                    message
+                );
+            }
+            ReviewProbeOutcome::Chosen => panic!("a failed probe must not select the model"),
+        }
     }
 }
 

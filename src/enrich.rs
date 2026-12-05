@@ -459,11 +459,40 @@ fn generate_narrative(
     }
 }
 
+/// What the picker loop does once a probe has finished.
+///
+/// RUST NOTE: the decision is a pure function on purpose. The retry policy is
+/// the part worth testing, and this function has no terminal, no network and
+/// no filesystem, so the tests run deterministically.
+enum WriterProbeOutcome {
+    /// The model answered: save it to `[ai] model` and stop asking.
+    Chosen,
+    /// The model stayed silent: say why, write nothing, and ask again.
+    Retry(String),
+}
+
+/// Decide what a finished probe means for the writer model.
+fn writer_probe_outcome(model: &str, answered: bool) -> WriterProbeOutcome {
+    if answered {
+        WriterProbeOutcome::Chosen
+    } else {
+        WriterProbeOutcome::Retry(format!(
+            "Model '{}' did not answer its probe. Pick another model below, or \
+             press Esc to cancel — nothing was saved.",
+            model
+        ))
+    }
+}
+
 /// Run AI models command for enrich role.
 ///
 /// The writer picker is the same shape as the reviewer's: list, pick, probe,
-/// save to `[ai] model` (format-preserving), and fail if the probe gets no
-/// answer so a chosen-but-broken model is never written to the config.
+/// then save to `[ai] model` (format-preserving). Pick and probe repeat until a
+/// model answers, so a model that fails its probe costs one round trip instead
+/// of ending the command; a chosen-but-broken model is never written.
+// RUST NOTE: `loop` here is not a busy wait — each pass blocks on the terminal
+// or on the network. The two ways out are a saved model and a cancelled
+// picker (`interact()` reports Esc as an error).
 pub fn run_ai_models_enrich(config: &crate::config::Config, config_path: &Path) -> Result<()> {
     let client = HttpChatClient::new(&config.ai)?;
     let models = client.list_models_sync().context("Failed to list models")?;
@@ -482,43 +511,46 @@ pub fn run_ai_models_enrich(config: &crate::config::Config, config_path: &Path) 
         println!("  {}{}", model, marker);
     }
 
-    let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("Pick the writer model")
-        .items(&models)
-        .default(0)
-        .interact()
-        .context("Model picker failed (is a terminal attached?)")?;
+    loop {
+        let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
+            .with_prompt("Pick the writer model")
+            .items(&models)
+            .default(0)
+            .interact()
+            .context("Model picker failed (is a terminal attached?)")?;
 
-    let chosen = &models[selection];
+        let chosen = &models[selection];
 
-    // The writer must not become the reviewer: a shared model shares blind
-    // spots, which is the whole reason M3 wants a different review model.
-    if chosen == &config.review.model {
-        println!(
-            "Note: this is the same model as `[review] model`. Pick a different \
-             model for reviewing, or pass --allow-same-model when running `review run`."
-        );
+        // The writer must not become the reviewer: a shared model shares blind
+        // spots, which is the whole reason M3 wants a different review model.
+        if chosen == &config.review.model {
+            println!(
+                "Note: this is the same model as `[review] model`. Pick a different \
+                 model for reviewing, or pass --allow-same-model when running `review run`."
+            );
+        }
+
+        println!("\nProbing model: {}", chosen);
+        let answered = probe_enrich_model(&client, chosen)?;
+        println!("Probe: {}", if answered { "ok" } else { "no answer" });
+
+        match writer_probe_outcome(chosen, answered) {
+            WriterProbeOutcome::Chosen => {
+                save_writer_model(config_path, chosen)?;
+                println!(
+                    "Saved writer model '{}' to {} ([ai] model)",
+                    chosen,
+                    config_path.display()
+                );
+                return Ok(());
+            }
+            WriterProbeOutcome::Retry(reason) => {
+                // Nothing was written: the picker is shown again so the owner
+                // can try another model without restarting the command.
+                println!("{}", reason);
+            }
+        }
     }
-
-    println!("\nProbing model: {}", chosen);
-    let model = probe_enrich_model(&client, chosen)?;
-    println!("Probe: {}", if model { "ok" } else { "no answer" });
-
-    if !model {
-        anyhow::bail!(
-            "Model '{}' did not answer its probe. Run `ai models` again to pick another.",
-            chosen
-        );
-    }
-
-    save_writer_model(config_path, chosen)?;
-    println!(
-        "Saved writer model '{}' to {} ([ai] model)",
-        chosen,
-        config_path.display()
-    );
-
-    Ok(())
 }
 
 /// Probe a candidate writer model with the smallest request that proves it answers.
@@ -857,6 +889,54 @@ mod redaction_and_fallback_tests {
         );
         assert!(narrative.failure.is_none());
         assert!(!narrative.summary.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    //! `ai models` retry policy for the writer: the pure decision under the
+    //! picker loop. No terminal, network or filesystem is involved, so these
+    //! tests are deterministic.
+    use super::*;
+
+    /// A model that answered stops the loop: the choice is saved, not retried.
+    #[test]
+    fn an_answered_probe_selects_the_model() {
+        assert!(matches!(
+            writer_probe_outcome("writer-model-a", true),
+            WriterProbeOutcome::Chosen
+        ));
+    }
+
+    /// A silent model sends the picker round again with a message that names
+    /// the model, explains what happened and how to leave.
+    #[test]
+    fn a_silent_probe_retries_and_explains_itself() {
+        match writer_probe_outcome("writer-model-b", false) {
+            WriterProbeOutcome::Retry(message) => {
+                assert!(
+                    message.contains("writer-model-b"),
+                    "name the model that failed: {}",
+                    message
+                );
+                assert!(
+                    message.contains("did not answer"),
+                    "explain the probe failure: {}",
+                    message
+                );
+                assert!(
+                    message.contains("Esc"),
+                    "tell the owner the picker can be cancelled: {}",
+                    message
+                );
+                assert!(
+                    message.contains("nothing was saved"),
+                    "promise that no config write happened: {}",
+                    message
+                );
+            }
+            WriterProbeOutcome::Chosen => panic!("a failed probe must not select the model"),
+        }
     }
 }
 
