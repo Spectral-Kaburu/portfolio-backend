@@ -14,7 +14,6 @@ pub struct AiConfig {
     pub connect_timeout_secs: u64,
     pub read_timeout_secs: u64,
     pub temperature: f64,
-    pub max_tokens: u32,
     pub digest_max_bytes: usize,
 }
 
@@ -29,7 +28,6 @@ impl Default for AiConfig {
             connect_timeout_secs: 10,
             read_timeout_secs: 120,
             temperature: 0.2,
-            max_tokens: 1500,
             digest_max_bytes: 6000,
         }
     }
@@ -221,7 +219,6 @@ max_retries = 4
 connect_timeout_secs = 10
 read_timeout_secs = 120
 temperature = 0.2
-max_tokens = 1500
 digest_max_bytes = 6000
 
 # Review Configuration (M3: Review)
