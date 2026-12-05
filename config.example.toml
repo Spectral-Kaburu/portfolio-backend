@@ -33,7 +33,6 @@ max_retries = 4
 connect_timeout_secs = 10
 read_timeout_secs = 120
 temperature = 0.2
-max_tokens = 1500
 digest_max_bytes = 6000
 
 # Review Configuration (M3: Review)
