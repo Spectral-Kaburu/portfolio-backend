@@ -58,12 +58,12 @@ enum Commands {
         #[arg(long)]
         validate: bool,
     },
-    /// Configure AI models and select projects for enrichment
+    /// Choose AI models and which projects get written about
     Ai {
         #[command(subcommand)]
         command: AiCommands,
     },
-    /// Enrich projects with AI-generated prose
+    /// Write project descriptions from repository activity
     Enrich {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
@@ -78,7 +78,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Review projects, or run a review subcommand
+    /// Check, edit, and approve descriptions before publishing
     Review {
         #[command(subcommand)]
         command: Option<ReviewCommands>,
@@ -102,16 +102,16 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum AiCommands {
-    /// List available AI models and probe the chosen one
+    /// Choose a writer or checker model and test that it answers
     Models {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
-        /// Role: enrich or review (default: enrich)
+        /// Model's job: writer (enrich) or checker (review)
         #[arg(long, default_value = "enrich")]
         role: String,
     },
-    /// Select projects for AI enrichment
+    /// Choose which projects get AI-written descriptions
     Select {
         /// Path to config file (default: config.toml)
         #[arg(short, long, default_value = "config.toml")]
@@ -124,7 +124,7 @@ enum AiCommands {
 
 #[derive(Subcommand)]
 enum ReviewCommands {
-    /// Run review checks and AI review
+    /// Check draft text for problems, optionally using a second model
     Run {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
@@ -150,7 +150,7 @@ enum ReviewCommands {
         #[arg(long)]
         allow_same_model: bool,
     },
-    /// Show review status table
+    /// Show which projects still need your approval
     Status {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
@@ -161,7 +161,7 @@ enum ReviewCommands {
         #[arg(short, long, default_value = "data/enriched.draft.json")]
         draft: PathBuf,
     },
-    /// Generate and review narrative
+    /// Write and approve a summary of recent activity
     Narrative {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
@@ -178,7 +178,7 @@ enum ReviewCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Export reviewed.json from approved projects
+    /// Save approved project descriptions to reviewed.json
     Export {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
