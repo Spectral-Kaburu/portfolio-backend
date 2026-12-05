@@ -10,7 +10,7 @@ The limits live in `AGENTS.md` so they can be checked at plan time without openi
 - **Workers:** at most **3 running at once**. Each does one slice and nothing else. A worker never spawns another agent.
 
 ## 3. Where workers live and how they are spawned
-Use the `hc` command for every Herdr operation. Take exact command syntax from the skill and `--help`, never from memory, because the CLI (Command Line Interface) changes. If a creation command returns an error or JSON (JavaScript Object Notation) that lacks what you need, stop and report. Do not retry blindly.
+Use the `hc` command for every Herdr operation. Take exact command syntax from the `--help`, never from memory, because the CLI (Command Line Interface) changes. If a creation command returns an error or JSON (JavaScript Object Notation) that lacks what you need, stop and report. Do not retry blindly.
 
 **Layout:** every worker gets its own Herdr **workspace**, created together with its own git worktree and branch. Never run two workers in one checkout.
 
@@ -20,9 +20,9 @@ Use the `hc` command for every Herdr operation. Take exact command syntax from t
 1. **Commit first.** A worktree contains only committed files. Commit the interface stubs and `AGENTS.md` on the base branch before spawning. Check with `--help` which commit a new worktree branch starts from, and confirm it includes them. `AGENTS.md` is discovered automatically by the harness inside the worktree, so briefs do not restate its rules.
 2. **Write the brief** to `.briefs/<worker>.md` in the main repo (gitignored). Use absolute paths.
 3. **Create the worktree workspace:** `herdr worktree create --cwd <repo> --branch worker/<name> --no-focus`. Read the workspace and pane ids from its JSON output. Never guess ids.
-4. **Launch with the brief already loaded:** `herdr pane run <pane> '<WORKER_CMD> @<abs>/.briefs/<worker>.md "Execute the attached brief."'`. The brief is delivered at launch, not typed in after the interface is up, which avoids readiness races.
-5. **Wait, don't poll.** Use Herdr's agent wait until the worker is blocked or done.
-6. **Read the result from the return file** (section 5), not from the screen. Use `pane read` only when a worker is blocked, to see what it is asking.
+4. **Launch with the brief already loaded:** `hc pane run <pane> '<WORKER_CMD> @<abs>/.briefs/<worker>.md "Execute the attached brief."'`. The brief is delivered at launch, not typed in after the interface is up, which avoids readiness races.
+5. **Report to the user:** Report a summary of work the agents will be doing and wait on a response.
+6. **Read the result from the return file** (section 5), not from the screen.
 7. **Follow-ups:** send a message to a running worker (for example the exact error from a failed check) with Herdr's agent prompt. Do not use it to deliver the initial brief.
 
 ## 4. How to split
@@ -44,7 +44,7 @@ Acceptance: <the exact criteria for your slice>
 Rules: AGENTS.md in your worktree applies in full. Never put API keys anywhere.
 If blocked or the spec is ambiguous: stop and say so in the return file. Do not guess.
 Return: as your last act, write <abs>/.briefs/<worker>.return.md, then stop.
-  Format, 10 lines or fewer: status (done or blocked), what you did,
+  Format: status (done or blocked), what you did,
   files changed, check results, open questions.
 ```
 The return file is the one allowed write outside a worker's owned files.
