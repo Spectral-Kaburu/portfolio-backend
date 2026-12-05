@@ -57,10 +57,12 @@ pub fn enrich(
     let mut projects_overview = Vec::new();
     let mut failed_projects = Vec::new();
 
-    // Each request carries one project's digest, so the byte cap is applied
-    // per project inside the loop. Building one digest for the whole run here
-    // would measure data that never leaves the machine together, and its error
-    // blocked every enrichment once the run outgrew the cap.
+    // Each request carries one project's digest: one AI session per project, so
+    // no request ever accumulates another project's context. No byte cap is
+    // applied to the input — every selected project's facts are sent in full,
+    // and shortening happens later, when the portfolio is compiled for output.
+    // (The old whole-run digest build here measured data that was never sent
+    // together, and its failure blocked every enrichment.)
 
     // Build evidence maps for each project
     let evidence_maps: HashMap<String, EvidenceMap> = facts
@@ -85,24 +87,11 @@ pub fn enrich(
             continue;
         }
 
-        // One project per request, capped like the spec's shrink order. A
-        // project that cannot fit after shrinking is reported, not silently
-        // sent oversized and not allowed to end the whole run.
-        let project_digest = match crate::digest::build_project_digest_within(
-            project,
-            active_days,
-            ai_config.digest_max_bytes,
-        ) {
-            Ok(digest) => digest,
-            Err(e) => {
-                eprintln!(
-                    "Digest for {} is too large for the configured limit: {}",
-                    project.name, e
-                );
-                failed_projects.push(project.name.clone());
-                continue;
-            }
-        };
+        // The project's full facts, uncapped: the digest is the input to one
+        // session and is sent whole. Nothing is shed here, so a project with a
+        // long README or a busy commit window is not truncated before the
+        // model sees it.
+        let project_digest = build_project_digest(project, active_days);
         let evidence_map = evidence_maps
             .get(&project.repo_id)
             .cloned()
