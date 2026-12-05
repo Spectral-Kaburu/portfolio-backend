@@ -146,11 +146,13 @@ Rules:
         },
     ];
 
+    // RUST NOTE: no token cap: `None` drops the field from the JSON body
+    // (`skip_serializing_if`), so the model's own limit applies.
     crate::ai_client::ChatRequest {
         model: config.model.clone(),
         messages,
         temperature: 0.2,
-        max_tokens: Some(1500),
+        max_tokens: None,
     }
 }
 
@@ -809,6 +811,19 @@ mod tests {
             .join("\n");
         assert!(body.contains("Approved Alpha overview"));
         assert!(!body.contains("Ghost"));
+    }
+
+    /// The reviewer body carries no token cap either: the model's own limit
+    /// applies, so this repo pins no number.
+    #[test]
+    fn reviewer_request_omits_any_token_cap() {
+        let request = build_narrative_reviewer_request(
+            "Recent work across 1 projects: Alpha.",
+            &["Approved Alpha overview".to_string()],
+            &[],
+            &ReviewConfig::default(),
+        );
+        assert_eq!(request.max_tokens, None);
     }
 
     /// Deny terms never appear in the request, including the prompt.
