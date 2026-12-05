@@ -152,3 +152,16 @@ over AI-generated prose without a timeout: a PCRE-style engine can take
 exponential time on a crafted input, `regex` cannot. The cost is that lookarounds
 and backreferences are unavailable — which is why the word-boundary check in
 `is_evidence_ref` walks the bytes backwards by hand instead of using `(?<=commit:)`.
+
+## Fact 15: `None` Is a Whole Message
+
+`ChatRequest.max_tokens` is `Option<u32>` and carries
+`#[serde(skip_serializing_if = "Option::is_none")]`, so `None` serializes the
+field **away** rather than sending `null`. That is the difference between "no
+opinion, use the model's own limit" and "limit of zero" — one is a field
+silently missing, the other is a body a provider may or may not accept. Rust's
+`Option` is the only reason the two can be told apart at the type level.
+
+It also removes a config key the owner had to keep in sync with the model they
+picked: `max_tokens = 1500` in `config.toml` was a number nobody re-checked when
+they ran `ai models` next.

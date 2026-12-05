@@ -39,6 +39,7 @@ This document maps Rust concepts to the files where they are introduced or heavi
 | JSON Schema Validation for AI Output | `src/enrich.rs`, `schemas/enriched.schema.json` |
 | Mock HTTP Server Testing | `tests/ai_client_tests.rs` |
 | Retry Logic with Exponential Backoff | `src/ai_client.rs` |
+| `Option` as "absent" in a wire format (`skip_serializing_if`) | `src/ai_client.rs` |
 
 ## M3 (Review)
 
