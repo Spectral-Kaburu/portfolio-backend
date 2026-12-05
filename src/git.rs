@@ -31,10 +31,42 @@ pub fn is_git_repo(dir: &Path) -> bool {
 
 /// Get the root commit hash (first commit) for repo_id.
 /// Returns first 12 characters.
+///
+/// An empty repository has no root commit: git exits non-zero on `HEAD` there,
+/// which used to surface as an `Err` and force callers to catch it. Returning an
+/// empty string instead is the "no id here" signal the caller already checks for
+/// (`Ok(s) if !s.is_empty()` in `scan.rs`), so the caller's own documented
+/// fallback — a portable SHA-256 of the path — is what assigns the id. Keeping
+/// the decision there is the point: the id must survive the repo's first commit
+/// being made later, and `scan.rs` is the module that documents and tests that.
+/// RUST NOTE: a real git failure (no git installed, not a repo) still returns
+/// `Err`; only "ran fine, had nothing to say" is an empty string.
 pub fn get_root_commit(dir: &Path) -> Result<String> {
-    let hash = run_git(dir, &["rev-list", "--max-parents=0", "HEAD"])?;
-    let first_line = hash.lines().next().unwrap_or("");
-    Ok(first_line.chars().take(12).collect())
+    let output = Command::new("git")
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .context("Failed to run git rev-list")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // An empty repo is a normal state, not a failure: git says "unknown
+        // revision" and has no root commit to return. An empty string is the
+        // "no id" signal the caller routes to its own documented fallback.
+        // RUST NOTE: git writes its fatal reason to stderr, which is not a
+        // stable API, so the exact text is matched only to tell the two cases
+        // apart; anything unrecognised stays an error, as before.
+        if stderr.contains("unknown revision") {
+            return Ok(String::new());
+        }
+        anyhow::bail!(
+            "git rev-list --max-parents=0 HEAD failed: {}",
+            stderr.trim()
+        );
+    }
+
+    let hash = String::from_utf8_lossy(&output.stdout);
+    Ok(hash.lines().next().unwrap_or("").chars().take(12).collect())
 }
 
 /// Get the current HEAD commit hash (short). Returns None if no commits.
@@ -496,6 +528,41 @@ mod tests {
             first
         );
         assert_eq!(get_commit_count(&dir).expect("count on empty repo"), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty repo has no root commit, so `get_root_commit` reports "no id"
+    /// with an empty string rather than an error. That is the signal
+    /// `process_repo` routes to its portable SHA-256 fallback, which is what
+    /// keeps a repo's id stable from before its first commit to after it.
+    #[test]
+    fn test_root_commit_of_an_empty_repo_is_an_empty_string_not_an_error() {
+        let dir = tmp_repo("no-root");
+        let root = get_root_commit(&dir).expect("empty repo is not a git failure");
+        assert_eq!(root, "");
+        // And with a commit the real hash comes back, 12 characters.
+        std::fs::write(dir.join("a.rs"), "x\n").expect("write fixture");
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "one"]);
+        let root = get_root_commit(&dir).expect("root commit after a commit");
+        assert_eq!(root.len(), 12, "root commit is 12 chars: {}", root);
+        assert!(root.chars().all(|c| c.is_ascii_hexdigit()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory that is not a git repository at all is still a real failure:
+    /// the empty-repo case must not swallow it.
+    #[test]
+    fn test_root_commit_of_a_non_git_directory_is_an_error() {
+        let dir = std::env::temp_dir().join("pe-git-not-a-repo");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = get_root_commit(&dir).expect_err("not a repo must be an error");
+        assert!(
+            err.to_string().contains("rev-list"),
+            "the failure should name the git command: {}",
+            err
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
