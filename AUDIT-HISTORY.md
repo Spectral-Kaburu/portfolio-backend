@@ -37,6 +37,13 @@
 - PTY smoke tests passed for `init`, `ai select`, interactive review, clickable Edit/Quit, `$EDITOR`, and both model-picker roles with successful and failed probes.
 - All external request tests used local mock servers and isolated temporary fixtures; no real API keys or owner repositories were used.
 
+## Follow-up: CLI help and model-picker retries
+
+- Commit `fd2665d` rewrote top-level and nested help in plain language: `ai` chooses models and projects, `enrich` writes project descriptions, and `review` checks and approves them before publishing.
+- Worker commits `f8d6587` and `a119b45` changed both model pickers so a failed probe returns to model selection instead of ending the session. Configuration is written only after a successful probe; Escape still cancels.
+- Verification: 481 tests passed, formatting and all-target clippy passed, and PTY tests confirmed a failed first probe followed by a successful second selection for both roles.
+- Independent review of these two follow-up commits is pending; they have not yet been merged into `main`.
+
 ## Scope limits
 
 - No live external AI API calls were made.
