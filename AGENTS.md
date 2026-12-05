@@ -23,7 +23,7 @@ Check at plan time, and again whenever the plan grows mid-work. You must split t
 - more than **2 modules** touched (a module is one `src/<name>.rs` file or `src/<name>/` directory)
 - more than about **300 new lines** of non-test code expected
 
-Use the **herdr skill** for this (Herdr is a terminal multiplexer for coding agents; this line is the explicit mention the skill needs to activate). Then read `docs/spec/delegation.md` and put the split in the plan you submit for approval. Only the lead agent delegates; workers never spawn workers.
+Use the **herdr skill** for this (Herdr is a terminal multiplexer for coding agents; this line is the explicit mention the skill needs to activate). Then read `docs/spec/delegation.md` and put the split in the plan you submit for approval. Only the lead agent delegates; workers never spawn workers. If Herdr is not running (`HERDR_ENV` is not set), stop and tell the human. Do not improvise parallelism and do not push on alone.
 
 ## Hard rules: privacy and safety
 - Read file contents only from the allowlist in the milestone spec (README, manifests). Never read, print or log `.env*`, keys, tokens, or anything outside the allowlist.
