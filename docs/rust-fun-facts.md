@@ -165,3 +165,17 @@ silently missing, the other is a body a provider may or may not accept. Rust's
 It also removes a config key the owner had to keep in sync with the model they
 picked: `max_tokens = 1500` in `config.toml` was a number nobody re-checked when
 they ran `ai models` next.
+
+## Fact 16: git's Failures Are Not All Errors
+
+`git rev-list HEAD` fails on an empty repository, but so does `git rev-list
+HEAD` in a directory that is not a repository at all. Same red exit code, two
+grammatically identical `fatal:` lines, opposite meanings: one is a repo that
+has not started, the other is the command pointed at the wrong folder.
+
+The old code called `?` on both and let `process_repo` catch whatever came back,
+so the two were indistinguishable by the time a decision was needed. Now
+`get_root_commit` reads stderr, returns `""` for the "unknown revision" case and
+re-raises everything else. The lesson: a subprocess's exit code is a number, not
+an error class — separating "expected state" from "failure" has to happen where
+the command runs, before the information about which one it was is thrown away.
