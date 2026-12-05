@@ -186,11 +186,13 @@ pub fn build_reviewer_request(
         content: user_content,
     });
 
+    // RUST NOTE: no token cap: `None` drops the field from the JSON body
+    // (`skip_serializing_if`), so the model's own limit applies.
     ChatRequest {
         model: config.model.clone(),
         messages,
         temperature: 0.2,
-        max_tokens: Some(1500),
+        max_tokens: None,
     }
 }
 
@@ -1737,6 +1739,13 @@ mod mock_tests {
         );
         let body = serde_json::to_string(&request).unwrap();
         assert!(!body.contains("SomeOtherProject"));
+        // No token cap in the body: the reviewer request shape is freed of the
+        // config number entirely, so this is the production shape.
+        assert!(
+            !body.contains("max_tokens"),
+            "unpinned cap expected: {}",
+            body
+        );
     }
 
     #[test]
