@@ -446,7 +446,7 @@ fn main() -> Result<()> {
             command:
                 Some(ReviewCommands::Export {
                     config,
-                    facts,
+                    facts: _facts,
                     draft,
                     overrides,
                     output,
@@ -455,15 +455,8 @@ fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&config)
                 .with_context(|| format!("Failed to load config from {}", config.display()))?;
-            export::run_export_with_paths(
-                &config.review,
-                &draft,
-                &overrides,
-                &facts,
-                &output,
-                config.active_days as i64,
-            )
-            .context("Review export failed")?;
+            export::run_export_with_paths(&config.review, &draft, &overrides, &output)
+                .context("Review export failed")?;
         }
     }
 
