@@ -40,9 +40,9 @@
           "items": { "type": "string" }
         },
         "source": {
-          "description": "How the text was produced. 'ai' is reviewed AI prose; 'minimal' is a card generated from facts.json for a project the owner did not send to the writer, so it appears in the portfolio with no AI call and no review decision.",
+          "description": "How the text was produced. 'ai' is reviewed prose the owner approved; 'card' is a short description the card writer generated in its own session and the export published without a review pass.",
           "type": "string",
-          "enum": ["ai", "minimal"]
+          "enum": ["ai", "card"]
         }
       }
     }
