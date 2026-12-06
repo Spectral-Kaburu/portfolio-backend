@@ -48,8 +48,23 @@ impl AiConfig {
 pub struct ReviewConfig {
     pub model: String,
     pub max_overview_chars: usize,
+    /// Character budget for a generated card. Hard-capped, because a card is
+    /// published without the owner reviewing it, so the model is only asked
+    /// and never trusted to stay inside it.
+    ///
+    /// Defaulted so a `config.toml` written before cards existed still loads:
+    /// an owner upgrading should not have to edit a file to keep the tool
+    /// running.
+    #[serde(default = "default_card_max_chars")]
+    pub card_max_chars: usize,
     pub jargon_terms: Vec<String>,
     pub deny_terms: Vec<String>,
+}
+
+/// The card budget when the config file does not say, which is what an
+/// existing `config.toml` looks like before the owner adds the key.
+fn default_card_max_chars() -> usize {
+    320
 }
 
 impl ReviewConfig {
@@ -66,6 +81,7 @@ impl Default for ReviewConfig {
         Self {
             model: String::new(),
             max_overview_chars: 700,
+            card_max_chars: 320,
             jargon_terms: vec![
                 "refactor".to_string(),
                 "middleware".to_string(),
@@ -225,7 +241,8 @@ digest_max_bytes = 6000
 # These settings control the AI review feature.
 [review]
 model = ""                  # must differ from [ai] model
-max_overview_chars = 700
+max_overview_chars = 700    # error if a reviewed overview is longer
+card_max_chars = 320        # hard cap on a generated card (published unreviewed)
 jargon_terms = ["refactor", "middleware", "endpoint", "pipeline", "daemon", "regex", "boilerplate", "scaffold", "async", "mutex", "API", "CLI", "TUI", "ORM", "JSON", "YAML"]
 deny_terms = []             # the owner's private words; checked in code only, NEVER sent to any API
 "#;
