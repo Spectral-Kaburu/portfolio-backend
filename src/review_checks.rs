@@ -359,6 +359,23 @@ fn is_evidence_ref(text: &[u8], at: usize) -> bool {
     )
 }
 
+/// Which deny terms appear in `text`, whole-word and case-insensitively.
+///
+/// The card writer uses this to refuse a card that carries one of the owner's
+/// private words. It shares `word_boundary_regex` with the review path so both
+/// mean exactly the same thing by "the term appears in the text".
+pub fn deny_term_hits(text: &str, deny_terms: &[String]) -> Vec<bool> {
+    deny_terms
+        .iter()
+        .map(|term| match word_boundary_regex(term) {
+            Ok(re) => re.is_match(text),
+            // An invalid term is a config typo: skipping it is what the review
+            // path does too, so the two cannot disagree about what it hid.
+            Err(_) => false,
+        })
+        .collect()
+}
+
 /// Prose lint checks for a text.
 pub fn prose_lint_checks(text: &str, location: &str) -> Vec<ReviewCheck> {
     let mut checks = Vec::new();
@@ -1096,6 +1113,7 @@ mod tests {
             related: Vec::new(),
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         }
     }
 
@@ -1320,6 +1338,7 @@ mod check_criteria_tests {
             related: Vec::new(),
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         }
     }
 
@@ -1714,6 +1733,7 @@ mod reviewer_followup_tests {
             related: Vec::new(),
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         }
     }
 
