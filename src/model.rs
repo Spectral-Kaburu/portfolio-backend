@@ -328,6 +328,12 @@ pub struct ReviewedProject {
     pub featured: bool,
     pub order: Option<i32>,
     pub related: Vec<String>,
+    /// How the text was produced. `"ai"` is reviewed AI prose;
+    /// `"minimal"` is a card generated from `facts.json` for a project the
+    /// owner did not send to the writer, so it appears in the portfolio
+    /// without any AI call and without needing a review decision.
+    #[serde(default)]
+    pub source: String,
 }
 
 /// Recent activity for export.
