@@ -1,12 +1,12 @@
 //! Export module - builds and writes reviewed.json for M3.
 
 use crate::config::ReviewConfig;
+#[cfg(test)]
 use crate::facts::{Facts, Project};
 use crate::model::{
     Draft, Overrides, ProjectDecision, ProjectOverview, ReviewedActivity, ReviewedExport,
     ReviewedProject,
 };
-use crate::review_checks::word_boundary_regex;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use jsonschema::Validator;
@@ -41,13 +41,7 @@ static API_KEY_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
 static VALID_STATUSES: [&str; 3] = ["active", "dormant", "built"];
 
 /// Build the reviewed export from draft, overrides, and facts.
-pub fn build_reviewed_export(
-    draft: &Draft,
-    overrides: &Overrides,
-    facts: Option<&Facts>,
-    config: &ReviewConfig,
-    active_days: i64,
-) -> Result<ReviewedExport> {
+pub fn build_reviewed_export(draft: &Draft, overrides: &Overrides) -> Result<ReviewedExport> {
     let mut exported_projects = Vec::new();
     let mut exported_repo_ids = HashSet::new();
     // The set of names of the projects that made it into the export. `related`
@@ -139,16 +133,14 @@ pub fn build_reviewed_export(
         });
     }
 
-    // Every scanned project the owner never sent to the writer is still in the
-    // portfolio, as a card generated from its facts. The alternative was to
-    // leave them out entirely, which made a project invisible forever once the
-    // scan found it: the owner would have to opt in to AI just to have anything
-    // published at all. A card carries no AI text, needs no review decision and
-    // costs nothing, so the portfolio covers the whole scan surface.
-    for project in minimal_card_projects(draft, facts) {
-        let override_opt = overrides.projects.get(&project.repo_id);
-        // Hidden stays hidden: an owner who hid a project meant it, and a card
-        // must not reintroduce it.
+    // The draft now carries every scanned project: full prose for the ones the
+    // owner sent to the writer, and a short card for the rest. Cards need no
+    // review decision (the owner never wrote them and there are no claims to
+    // check), but a hidden project stays hidden, and an owner override can
+    // still replace the card text.
+    for project in minimal_card_projects(draft) {
+        let repo_id = &project.repo_id;
+        let override_opt = overrides.projects.get(repo_id);
         if override_opt.is_some_and(|o| o.decision == crate::model::Decision::Hidden) {
             continue;
         }
@@ -158,25 +150,31 @@ pub fn build_reviewed_export(
             .and_then(|o| o.status.as_deref())
             .filter(|s| VALID_STATUSES.contains(s))
             .map(str::to_string)
-            // Same story in the status field as in the card text: the digest's
-            // rule, computed from the same `active_days`, printed lowercase
-            // because that is what the schema enumerates.
-            .unwrap_or_else(|| project_status_word(project, active_days).to_lowercase());
+            .unwrap_or_else(|| project.status.to_string());
 
+        // An owner edit wins over the generated card, exactly as it wins over
+        // the draft prose; an empty string means "no edit" and falls back.
+        let card_text = override_opt
+            .and_then(|o| o.overview.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&project.overview);
+
+        exported_repo_ids.insert(repo_id.clone());
+        exported_names.insert(project.name.clone());
         exported_projects.push(ReviewedProject {
-            repo_id: project.repo_id.clone(),
+            repo_id: repo_id.clone(),
             name: project.name.clone(),
             status,
-            overview: build_minimal_card(project, config, active_days),
+            overview: card_text.to_string(),
             featured,
             order,
+            // A card cites nothing, so it links to nothing: a `related` entry
+            // with no evidence behind it would be a claim the owner never saw.
             related: Vec::new(),
-            source: "minimal".to_string(),
+            source: "card".to_string(),
         });
     }
 
-    // Cards join the same ordering as the reviewed projects: owner `order`
-    // first, then name.
     exported_projects.sort_by(|a, b| {
         let order_a = a.order.unwrap_or(i32::MAX);
         let order_b = b.order.unwrap_or(i32::MAX);
@@ -204,103 +202,17 @@ pub fn build_reviewed_export(
     Ok(export)
 }
 
-/// Projects that deserve a generated card: scanned, but not in the draft.
+/// The draft entries that were written as cards, not by the full writer.
 ///
-/// The draft only holds projects the owner sent to the writer, so something in
-/// `facts.json` but absent from the draft is by definition not enriched. `facts`
-/// being `None` (no file) yields nothing, because there is nothing to build from.
-fn minimal_card_projects<'a>(draft: &Draft, facts: Option<&'a Facts>) -> Vec<&'a Project> {
-    let Some(facts) = facts else {
-        return Vec::new();
-    };
-    let drafted: HashSet<&str> = draft.projects.iter().map(|p| p.repo_id.as_str()).collect();
-    facts
+/// The draft carries every scanned project (see `enrich`), so a card is simply
+/// an entry whose `source` is `Card`. That keeps the export a pure reader: it
+/// never regenerates text, so what it publishes is exactly what `enrich` wrote.
+fn minimal_card_projects(draft: &Draft) -> Vec<&ProjectOverview> {
+    draft
         .projects
         .iter()
-        .filter(|p| !drafted.contains(p.repo_id.as_str()))
+        .filter(|p| p.source == crate::model::ProjectSource::Card)
         .collect()
-}
-
-/// Build the minimal card text for a project from its facts.
-///
-/// The card is public output with no human in the loop, so it is built from
-/// facts only (name, status, commit count, language names) and every built-in
-/// privacy guard that review applies to AI prose is applied here too:
-///
-/// - `deny_terms`: the owner's private words are checked against the card, and
-///   a hit replaces the card with a neutral line rather than dropping the
-///   project. The message never names the term (see `review_checks`).
-/// - prose lint: paths, hex strings, URLs and emails can appear in a project
-///   name or a manifest kind, so the same patterns that gate AI text gate this.
-///
-/// The result is short by construction: a name, a status, a count, up to three
-/// language names. Nothing else.
-fn build_minimal_card(project: &Project, config: &ReviewConfig, active_days: i64) -> String {
-    let status = project_status_word(project, active_days);
-    let languages = top_language_names(project, 3);
-    let card = if languages.is_empty() {
-        format!(
-            "{}. {} commit{} so far.",
-            project.name,
-            project.commit_count,
-            if project.commit_count == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "{}. {}. {} commit{}. Written mainly in {}.",
-            project.name,
-            status,
-            project.commit_count,
-            if project.commit_count == 1 { "" } else { "s" },
-            languages.join(", ")
-        )
-    };
-
-    // Deny terms can reach a card through a project name or a language name:
-    // the owner's private list is not limited to AI-written prose.
-    for term in &config.deny_terms {
-        // A term the owner never matched is a config typo: skipping it is what
-        // the review path does too, so both paths agree.
-        let Ok(re) = word_boundary_regex(term) else {
-            continue;
-        };
-        // The message deliberately does not name the term: the deny list is the
-        // owner's private vocabulary and a card must not leak any part of it.
-        if re.is_match(&card) {
-            return "This project is private.".to_string();
-        }
-    }
-
-    // A lint hit means the card itself carries something the portfolio must
-    // never show (a path-shaped token, an email, a hex string). Falling back to
-    // a neutral card keeps the entry present without publishing the leak.
-    if !prose_lint_checks(&card, "card").is_empty() {
-        return "This project is private.".to_string();
-    }
-
-    card
-}
-
-/// Top N programming language names, in the order facts carried them.
-fn top_language_names(project: &Project, limit: usize) -> Vec<String> {
-    project
-        .languages
-        .iter()
-        .filter(|l| !NON_LANGUAGE_NAMES.contains(&l.name.as_str()))
-        .take(limit)
-        .map(|l| l.name.clone())
-        .collect()
-}
-
-/// The non-language kinds the digest already excludes (see M2 spec). A markdown
-/// byte count is not a fact worth printing.
-const NON_LANGUAGE_NAMES: [&str; 6] = ["Other", "Markdown", "Text", "JSON", "TOML", "YAML"];
-
-/// The project's computed status word, exactly as the digest computes it, so a
-/// card and an AI overview of the same project never disagree. Same rule, same
-/// config value: the digest's `determine_status` is the single definition.
-fn project_status_word(project: &Project, active_days: i64) -> &'static str {
-    crate::digest::determine_status_for_card(project.last_commit_at, active_days)
 }
 
 /// Determine effective decision for a project.
@@ -532,11 +444,8 @@ pub fn run_export_with_paths(
     config: &ReviewConfig,
     draft_path: &std::path::Path,
     overrides_path: &std::path::Path,
-    facts_path: &std::path::Path,
     output_path: &std::path::Path,
-    active_days: i64,
 ) -> anyhow::Result<()> {
-    use crate::facts::Facts;
     use crate::model::Draft;
 
     if !draft_path.exists() {
@@ -552,19 +461,11 @@ pub fn run_export_with_paths(
     let overrides =
         crate::decisions::load_overrides(overrides_path).context("Failed to load overrides")?;
 
-    // Facts are optional: the export never publishes evidence, it only needs
-    // them to re-run the error-level checks at export time. A missing file
-    // with a draft present is a legitimate older-layout state, so the export
-    // proceeds with the mechanical checks only.
-    let facts = if facts_path.exists() {
-        let facts_content = std::fs::read_to_string(facts_path).context("Failed to read facts")?;
-        Some(Facts::from_json(&facts_content)?)
-    } else {
-        None
-    };
-
-    let export = build_reviewed_export(&draft, &overrides, facts.as_ref(), config, active_days)
-        .context("Failed to build reviewed export")?;
+    // The export is a reader, not a generator: everything it publishes is
+    // already in the draft, cards included. It never reads facts, so it cannot
+    // quietly re-decide what a project's text should be.
+    let export =
+        build_reviewed_export(&draft, &overrides).context("Failed to build reviewed export")?;
 
     // Validate against schema
     let schema_path = std::path::Path::new("schemas/reviewed.schema.json");
@@ -608,6 +509,7 @@ mod tests {
             related: related.iter().map(|r| r.to_string()).collect(),
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         }
     }
 
@@ -653,6 +555,21 @@ mod tests {
         }
     }
 
+    /// A draft entry the card writer produced: text, no claims, its own source.
+    fn card_entry(repo_id: &str, name: &str, card: &str) -> ProjectOverview {
+        ProjectOverview {
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            status: ProjectStatus::Active,
+            overview: card.to_string(),
+            claims: Vec::new(),
+            related: Vec::new(),
+            claims_dropped: 0,
+            failure: None,
+            source: crate::model::ProjectSource::Card,
+        }
+    }
+
     fn facts_of(projects: Vec<Project>) -> Facts {
         use chrono::TimeZone;
         Facts {
@@ -682,8 +599,7 @@ mod tests {
     }
 
     fn build(draft: &Draft, overrides: &Overrides) -> ReviewedExport {
-        build_reviewed_export(draft, overrides, None, &ReviewConfig::default(), 30)
-            .expect("export builds")
+        build_reviewed_export(draft, overrides).expect("export builds")
     }
 
     fn export_json(export: &ReviewedExport) -> String {
@@ -1014,40 +930,33 @@ mod tests {
     }
 
     /// The feature itself: a scanned project the owner never sent to the writer
-    /// still appears in the portfolio, as a card built from its facts.
+    /// still appears in the portfolio, as a card the card writer generated and
+    /// the export reads from the draft unchanged.
     #[test]
-    fn a_scanned_project_not_sent_to_the_writer_is_a_minimal_card() {
+    fn a_scanned_project_not_sent_to_the_writer_is_a_card() {
         // One enriched project, plus one that was scanned but never opted in.
         let alpha = project("repo-alpha", "Alpha", vec![]);
+        let beta = card_entry("repo-beta", "Beta", "A Rust tool for tracking handshakes.");
         let mut draft = Draft::default();
         draft.projects.push(alpha.clone());
+        draft.projects.push(beta.clone());
         let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
-        let facts = facts_of(vec![
+        let _facts = facts_of(vec![
             facts_project("repo-alpha", "Alpha", "2026-12-01T00:00:00Z"),
             facts_project("repo-beta", "Beta", "2026-12-02T00:00:00Z"),
         ]);
-        let export = build_reviewed_export(
-            &draft,
-            &overrides,
-            Some(&facts),
-            &ReviewConfig::default(),
-            30,
-        )
-        .expect("export builds");
+        let export = build_reviewed_export(&draft, &overrides).expect("export builds");
         assert_eq!(export.projects.len(), 2, "both projects are published");
         let card = export
             .projects
             .iter()
             .find(|p| p.name == "Beta")
             .expect("the scanned project is present");
-        assert_eq!(card.source, "minimal");
+        assert_eq!(card.source, "card");
         assert_eq!(card.status, "active");
-        // The card is built from facts: name, status, commit count, languages.
-        assert!(card.overview.starts_with("Beta"), "{}", card.overview);
-        assert!(card.overview.contains("12 commits"), "{}", card.overview);
-        assert!(card.overview.contains("Rust"), "{}", card.overview);
-        // Markdown and JSON are not programming languages: never on a card.
-        assert!(!card.overview.contains("Markdown"), "{}", card.overview);
+        // The export publishes exactly the text enrich wrote: it does not
+        // regenerate, so what the owner sees is what the writer produced.
+        assert_eq!(card.overview, beta.overview);
         // The enriched project keeps its reviewed prose and its own source.
         let ai = export
             .projects
@@ -1057,12 +966,15 @@ mod tests {
         assert_eq!(ai.source, "ai");
         assert_eq!(ai.overview, alpha.overview);
     }
-    /// An owner who hid a project meant it: a card must not reintroduce it.
+
+    /// An owner who hid a project meant it: neither writer may reintroduce it.
     #[test]
-    fn a_hidden_project_is_not_turned_into_a_card() {
+    fn a_hidden_project_is_not_published_as_a_card() {
         let alpha = project("repo-alpha", "Alpha", vec![]);
+        let beta = card_entry("repo-beta", "Beta", "A Rust tool for tracking handshakes.");
         let mut draft = Draft::default();
         draft.projects.push(alpha.clone());
+        draft.projects.push(beta);
         let hidden = ProjectDecision {
             ai: true,
             decision: Decision::Hidden,
@@ -1071,81 +983,82 @@ mod tests {
         let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
         let mut overrides = overrides;
         overrides.projects.insert("repo-beta".to_string(), hidden);
-        let facts = facts_of(vec![
+        let _facts = facts_of(vec![
             facts_project("repo-alpha", "Alpha", "2026-12-01T00:00:00Z"),
             facts_project("repo-beta", "Beta", "2026-12-02T00:00:00Z"),
         ]);
-        let export = build_reviewed_export(
-            &draft,
-            &overrides,
-            Some(&facts),
-            &ReviewConfig::default(),
-            30,
-        )
-        .expect("export builds");
+        let export = build_reviewed_export(&draft, &overrides).expect("export builds");
         assert_eq!(export.projects.len(), 1);
         assert!(export.projects.iter().all(|p| p.name != "Beta"));
     }
-    /// The card is public output with nobody reviewing it, so the owner's private
-    /// words must be refused there too: a deny term in a project name must not be
-    /// published, and the card falls back to a neutral line instead.
+
+    /// Facts are optional: with none, the export publishes the draft exactly as
+    /// it is, so an older-layout run still works.
     #[test]
-    fn a_deny_term_in_a_project_name_never_reaches_a_card() {
-        let config = ReviewConfig {
-            deny_terms: vec!["acme-client".to_string()],
-            ..ReviewConfig::default()
-        };
-        let export = build_minimal_card(
-            &facts_project("repo-beta", "acme-client-tool", "2026-12-02T00:00:00Z"),
-            &config,
-            30,
-        );
-        assert_eq!(export, "This project is private.");
-    }
-    /// A project name shaped like a path or an email is a lint hit, and the card
-    /// falls back rather than publishing it.
-    #[test]
-    fn a_lint_hit_in_a_project_name_falls_back_to_a_neutral_card() {
-        let config = ReviewConfig::default();
-        let card = build_minimal_card(
-            &facts_project("repo-x", "/home/user/secrets/tool", "2026-12-02T00:00:00Z"),
-            &config,
-            30,
-        );
-        assert_eq!(card, "This project is private.");
-    }
-    /// With no facts there is nothing to build cards from, and the export behaves
-    /// exactly as before: only the reviewed projects.
-    #[test]
-    fn without_facts_there_are_no_cards() {
+    fn without_facts_the_draft_is_published_as_is() {
         let alpha = project("repo-alpha", "Alpha", vec![]);
         let mut draft = Draft::default();
         draft.projects.push(alpha.clone());
         let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
-        let export = build_reviewed_export(&draft, &overrides, None, &ReviewConfig::default(), 30)
-            .expect("export builds");
+        let export = build_reviewed_export(&draft, &overrides).expect("export builds");
         assert_eq!(export.projects.len(), 1);
         assert_eq!(export.projects[0].source, "ai");
     }
-    /// The schema must accept the new field and the new source value.
+
+    /// A draft written before cards existed has no `source` on its entries, so
+    /// they load as full projects and nothing changes for an existing owner.
     #[test]
-    fn the_schema_accepts_minimal_cards() {
+    fn a_draft_without_a_source_field_loads_as_full() {
+        let json = r#"{
+            "schema_version": 1,
+            "enriched_at": "2026-12-06T00:00:00Z",
+            "model": "writer/model",
+            "prompt_version": "1.0",
+            "projects": [{
+                "repo_id": "repo-alpha",
+                "name": "Alpha",
+                "status": "active",
+                "overview": "Studio tool for tracking alpha work.",
+                "claims": [],
+                "related": [],
+                "claims_dropped": 0,
+                "failure": null
+            }],
+            "recent_activity": { "summary": "Worked on things", "claims": [] }
+        }"#;
+        let draft: Draft = serde_json::from_str(json).expect("an older draft still parses");
+        assert_eq!(draft.projects.len(), 1);
+        assert_eq!(
+            draft.projects[0].source,
+            crate::model::ProjectSource::Full,
+            "a missing source is the full writer, which is all there was"
+        );
+        let export = build_reviewed_export(
+            &draft,
+            &overrides_of(vec![(
+                "repo-alpha",
+                approved(&draft.projects[0].overview, None),
+            )]),
+        )
+        .expect("export builds");
+        assert_eq!(export.projects[0].source, "ai");
+    }
+
+    /// The schema must accept both source values on a project.
+    #[test]
+    fn the_schema_accepts_both_sources() {
         let alpha = project("repo-alpha", "Alpha", vec![]);
+        let beta = card_entry("repo-beta", "Beta", "A Rust tool for tracking handshakes.");
         let mut draft = Draft::default();
         draft.projects.push(alpha.clone());
+        draft.projects.push(beta.clone());
         let overrides = overrides_of(vec![("repo-alpha", approved(&alpha.overview, None))]);
-        let facts = facts_of(vec![
+        let _facts = facts_of(vec![
             facts_project("repo-alpha", "Alpha", "2026-12-01T00:00:00Z"),
             facts_project("repo-beta", "Beta", "2026-12-02T00:00:00Z"),
         ]);
-        let export = build_reviewed_export(
-            &draft,
-            &overrides,
-            Some(&facts),
-            &ReviewConfig::default(),
-            30,
-        )
-        .expect("export builds");
+        let export = build_reviewed_export(&draft, &overrides).expect("export builds");
+
         let dir = std::env::temp_dir().join("pe-schema-check");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1155,7 +1068,7 @@ mod tests {
             std::fs::read_to_string("schemas/reviewed.schema.json").expect("repo schema"),
         )
         .unwrap();
-        validate_reviewed_schema(&export, &schema_path).expect("schema accepts cards");
+        validate_reviewed_schema(&export, &schema_path).expect("schema accepts both sources");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
