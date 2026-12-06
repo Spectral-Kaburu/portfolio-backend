@@ -190,6 +190,74 @@ pub fn build_project_digest(project: &Project, active_days: i64) -> ProjectDiges
 #[allow(dead_code)]
 const SHORTENED_README_CHARS: usize = 400;
 
+/// The facts-only card, used when the card writer produced nothing usable.
+///
+/// It is deliberately the boring version: the project's name, its computed
+/// status, its commit count and its top languages. No API produced it, so a
+/// failure in the card session cannot corrupt the published text, and the
+/// portfolio still covers the scan.
+///
+/// The same guards run here as on an AI card, because this text is published
+/// with nobody reviewing it either: a deny term or a lint hit falls back to a
+/// neutral line rather than the facts it came from.
+pub fn facts_card_text(
+    project: &Project,
+    active_days: i64,
+    config: &crate::config::ReviewConfig,
+) -> String {
+    let status = determine_status_for_card(project.last_commit_at, active_days).to_lowercase();
+    let languages = top_language_names(project, 3);
+    let card = if languages.is_empty() {
+        format!(
+            "{}. {} commit{} so far.",
+            project.name,
+            project.commit_count,
+            if project.commit_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{}. {}. {} commit{}. Written mainly in {}.",
+            project.name,
+            status,
+            project.commit_count,
+            if project.commit_count == 1 { "" } else { "s" },
+            languages.join(", ")
+        )
+    };
+
+    let private = crate::review_checks::deny_term_hits(&card, &config.deny_terms)
+        .into_iter()
+        .any(|hit| hit);
+    if private {
+        return "This project is private.".to_string();
+    }
+
+    let lint = crate::review_checks::prose_lint_checks(&card, "card");
+    let bad = lint
+        .iter()
+        .any(|c| c.severity == crate::model::Severity::Error && c.code == "prose_lint");
+    if bad {
+        return "This project is private.".to_string();
+    }
+
+    card
+}
+
+/// Top N programming language names, in the order facts carried them.
+pub fn top_language_names(project: &Project, limit: usize) -> Vec<String> {
+    project
+        .languages
+        .iter()
+        .filter(|l| !NON_LANGUAGE_NAMES.contains(&l.name.as_str()))
+        .take(limit)
+        .map(|l| l.name.clone())
+        .collect()
+}
+
+/// The kinds that are not programming languages (see the M2 spec). A markdown
+/// byte count is not a fact worth printing.
+const NON_LANGUAGE_NAMES: [&str; 6] = ["Other", "Markdown", "Text", "JSON", "TOML", "YAML"];
+
 /// Build the complete AI request digest, honouring `max_bytes`.
 ///
 /// Shrink order, per spec: drop the oldest commits first, then shorten the
