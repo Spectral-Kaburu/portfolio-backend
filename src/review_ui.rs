@@ -864,6 +864,7 @@ mod tests {
                 related: vec![],
                 claims_dropped: 0,
                 failure: None,
+                source: crate::model::ProjectSource::Full,
             }],
             recent_activity: crate::model::RecentActivity {
                 summary: "A narrative.".to_string(),
@@ -946,6 +947,7 @@ mod tests {
             related: vec![],
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         };
         let mut overrides = crate::model::Overrides::default();
         assert_eq!(published_text_of(&overrides, &project), "Draft text");

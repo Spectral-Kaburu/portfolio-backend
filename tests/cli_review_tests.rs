@@ -39,6 +39,7 @@ fn sample_draft() -> Draft {
         related: Vec::new(),
         claims_dropped: 0,
         failure: None,
+        source: portfolio_engine::model::ProjectSource::Full,
     });
     draft
 }

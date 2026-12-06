@@ -538,6 +538,7 @@ mod tests {
             related: vec![],
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         }
     }
 
