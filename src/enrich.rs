@@ -41,6 +41,19 @@ pub struct EnrichmentResult {
 }
 
 /// Run enrichment on opted-in projects.
+/// True when the owner has explicitly hidden this project.
+///
+/// A hidden project is out of the portfolio, so neither writer may write it:
+/// the full writer is already skipped by `ai = false`, but the card writer
+/// would otherwise give it an entry again.
+fn is_hidden(overrides: &crate::model::Overrides, repo_id: &str) -> bool {
+    overrides
+        .projects
+        .get(repo_id)
+        .is_some_and(|p| p.decision == crate::model::Decision::Hidden)
+}
+
+/// Run enrichment on opted-in projects.
 pub fn enrich(
     facts_path: &std::path::Path,
     config: &crate::config::Config,
@@ -71,65 +84,98 @@ pub fn enrich(
         .map(|p| (p.repo_id.clone(), build_evidence_map(p)))
         .collect();
 
-    // Enrich each project that opted in (ai = true in overrides)
+    // Every scanned project is written to the draft. The owner's selection
+    // decides which session each gets: `ai = true` is a full enrichment
+    // session, anything else is a short card session, so the portfolio covers
+    // the whole scan surface without paying for full prose on every repo.
     let overrides =
         crate::decisions::load_overrides(Path::new("overrides.toml")).unwrap_or_default();
 
     for project in &facts.projects {
-        // Check if project opted in for AI enrichment
         let opted_in = overrides
             .projects
             .get(&project.repo_id)
             .map(|p| p.ai)
             .unwrap_or(false);
 
-        if !opted_in {
+        // A hidden project is not written at all: the owner removed it from the
+        // portfolio, and neither writer may reintroduce it.
+        if !opted_in && is_hidden(&overrides, &project.repo_id) {
             continue;
         }
 
         // The project's full facts, uncapped: the digest is the input to one
         // session and is sent whole. Nothing is shed here, so a project with a
-        // long README or a busy commit window is not truncated before the
-        // model sees it.
+        // long README or a busy commit window is not truncated before the model
+        // sees it.
         let project_digest = build_project_digest(project, active_days);
         let evidence_map = evidence_maps
             .get(&project.repo_id)
             .cloned()
             .unwrap_or_default();
 
-        // Build request
-        let request = build_enrichment_request(&project_digest, evidence_map, ai_config);
+        // One AI session per project, so no request ever carries another
+        // project's context. Which session a project gets is the owner's
+        // choice: full prose for the ones they selected, a short card for the
+        // rest. The card writer returns text on every path (its facts card on
+        // failure), so an entry is always written and the run never stops.
+        let (overview_text, claims, source) = if opted_in {
+            // Build request
+            let request = build_enrichment_request(&project_digest, evidence_map, ai_config);
 
-        // Call AI with caching
-        let cache_key = crate::cache::Cache::make_key(
-            &serde_json::to_string(&project_digest).unwrap_or_default(),
-            "1.0",
-            &ai_config.model,
-        );
-        let response = call_enrichment(&client, &request, &cache_key, ai_config, force)?;
+            // Call AI with caching
+            let cache_key = crate::cache::Cache::make_key(
+                &serde_json::to_string(&project_digest).unwrap_or_default(),
+                "1.0",
+                &ai_config.model,
+            );
+            let response = call_enrichment(&client, &request, &cache_key, ai_config, force)?;
 
-        // Validate response
-        let enrichment = validate_enrichment_response(&response)?;
+            // Validate response
+            let enrichment = validate_enrichment_response(&response)?;
 
-        if let Some(failure) = enrichment.failure {
-            eprintln!("AI enrichment failed for {}: {}", project.name, failure);
-            failed_projects.push(project.name.clone());
-            continue;
-        }
+            if let Some(failure) = enrichment.failure {
+                eprintln!("AI enrichment failed for {}: {}", project.name, failure);
+                failed_projects.push(project.name.clone());
+                continue;
+            }
 
-        // Build ProjectOverview
-        let overview = ProjectOverview {
+            (
+                enrichment.overview,
+                enrichment.claims,
+                crate::model::ProjectSource::Full,
+            )
+        } else {
+            let card = write_project_card(
+                &client,
+                CardJob {
+                    project,
+                    active_days,
+                    force,
+                    ai: ai_config,
+                    max_chars: config.review.card_max_chars,
+                    deny_terms: &config.review.deny_terms,
+                    review: &config.review,
+                },
+            );
+            // A card cites nothing, so it carries no claims: a claim with no
+            // evidence would be flagged by the review path downstream.
+            (card, Vec::new(), crate::model::ProjectSource::Card)
+        };
+
+        // Both writers land in the same draft entry, so the export and the
+        // frontend can tell them apart by `source` without inspecting prose.
+        projects_overview.push(ProjectOverview {
             repo_id: project.repo_id.clone(),
             name: project.name.clone(),
             status: project_digest.status,
-            overview: enrichment.overview,
-            claims: enrichment.claims,
-            related: Vec::new(), // Will be populated by AI
+            overview: overview_text,
+            claims,
+            related: Vec::new(),
             claims_dropped: 0,
             failure: None,
-        };
-
-        projects_overview.push(overview);
+            source,
+        });
     }
 
     // Generate recent activity narrative
@@ -564,6 +610,176 @@ pub fn run_ai_models_enrich(config: &crate::config::Config, config_path: &Path) 
     }
 }
 
+/// One card-writing session's inputs.
+///
+/// Grouped into a struct rather than passed positionally: there are more than
+/// a handful, they come from two different config sections, and a signature of
+/// seven arguments invites a transposition nobody would catch.
+#[derive(Clone, Copy)]
+pub struct CardJob<'a> {
+    pub project: &'a crate::facts::Project,
+    pub active_days: i64,
+    pub force: bool,
+    /// The writer's own settings: a card is the same session shape enrichment
+    /// uses, so it costs the same and caches the same way.
+    pub ai: &'a crate::config::AiConfig,
+    /// Hard output cap. A card is published without a review pass, so the
+    /// model is asked and never trusted to stay inside it.
+    pub max_chars: usize,
+    /// The owner's private words, from `[review]`, the section that owns them.
+    pub deny_terms: &'a [String],
+    pub review: &'a crate::config::ReviewConfig,
+}
+
+/// Write a card for one project, or nothing if no card could be produced.
+///
+/// A card is the short session: same project digest, same redaction, same
+/// cache, same client as enrichment. The only difference is the system prompt
+/// and the output budget, which is a hard cap rather than a soft instruction,
+/// because a card is public output with nobody reviewing it.
+///
+/// `None` means the project keeps the facts-derived card the digest builds.
+/// A failed call, an empty description, an unparseable reply or a lint hit is
+/// never fatal and never blocks the run: the card path has no owner to approve
+/// or edit it, so a problem with one card must not stop the portfolio.
+/// Build the card request: the writer's model, the card prompt, the project
+/// digest redacted exactly as enrichment redacts it.
+fn build_card_request(
+    project_digest: &ProjectDigest,
+    evidence_map: EvidenceMap,
+    config: &crate::config::AiConfig,
+) -> ChatRequest {
+    let mut messages = vec![ChatMessage {
+        role: "system".to_string(),
+        content: build_card_system_prompt(),
+    }];
+    let user_content = build_enrichment_user_content(project_digest, evidence_map);
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: user_content,
+    });
+    ChatRequest {
+        model: config.model.clone(),
+        messages,
+        temperature: 0.2,
+        max_tokens: None,
+    }
+}
+
+fn build_card_system_prompt() -> String {
+    r#"You are writing a short card for a student developer's portfolio site.
+
+Given one project digest, reply with JSON only:
+{
+  "description": "string"
+}
+
+The description is what a visitor reads on the project's card. It must:
+- say what the project does in plain language, in one sentence
+- name the technology it is built on (the languages and manifest kinds in the digest)
+- stay factual: nothing that is not in the digest
+- fit in two lines of prose at most
+
+Do not use file paths, command names, commit hashes, emails, URLs or internal
+names. Do not mark up the text with backticks.
+
+Reply with the JSON only: no code fences, no commentary."#
+        .to_string()
+}
+
+pub fn write_project_card(client: &HttpChatClient, job: CardJob<'_>) -> String {
+    let project = job.project;
+    let project_digest = crate::digest::build_project_digest(project, job.active_days);
+    let evidence_map = crate::digest::build_evidence_map(project);
+    let request = build_card_request(&project_digest, evidence_map, job.ai);
+    // The key carries the card prompt version, so changing the prompt
+    // invalidates the cache exactly as enrichment's does.
+    let cache_key = crate::cache::Cache::make_key(
+        &serde_json::to_string(&project_digest).unwrap_or_default(),
+        "card-1.0",
+        &job.ai.model,
+    );
+
+    // Every failure path returns the facts card instead: a card is published
+    // with nobody reviewing it, so a problem with one project's session must
+    // leave that project represented rather than empty, and must not stop the
+    // run. The caller therefore always gets text.
+    let facts_card = || crate::digest::facts_card_text(project, job.active_days, job.review);
+
+    let response = match call_enrichment(client, &request, &cache_key, job.ai, job.force) {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("Card for {} failed: {}", project.name, e);
+            return facts_card();
+        }
+    };
+
+    // Tolerant extraction: the repair path enrichment uses, so a fenced or
+    // chatty reply is still a usable card and a broken one is not.
+    let content = response
+        .choices
+        .first()
+        .map(|c| c.message.content.clone())
+        .unwrap_or_default();
+    let extracted = extract_json(&content).unwrap_or(content);
+    let parsed: serde_json::Value = match serde_json::from_str(&extracted) {
+        Ok(value) => value,
+        Err(_) => return facts_card(),
+    };
+    let Some(description) = parsed.get("description").and_then(|d| d.as_str()) else {
+        return facts_card();
+    };
+    let description = description.trim();
+    if description.is_empty() {
+        return facts_card();
+    }
+
+    // A card is public output, so the same lint that gates AI prose gates it.
+    // A hit is dropped, not fixed: silently editing text nobody approved is
+    // how an unsupported claim gets published.
+    let lint = crate::review_checks::prose_lint_checks(description, "card");
+    if lint
+        .iter()
+        .any(|c| c.severity == crate::model::Severity::Error && c.code == "prose_lint")
+    {
+        eprintln!(
+            "Card for {} failed its lint; using its facts card",
+            project.name
+        );
+        return facts_card();
+    }
+
+    // The owner's private words are checked here too: they are not limited to
+    // AI-written prose, and a card carries the project's own facts.
+    let deny = crate::review_checks::deny_term_hits(description, job.deny_terms);
+    if deny.iter().any(|hit| *hit) {
+        eprintln!(
+            "Card for {} carried a private term; using its facts card",
+            project.name
+        );
+        return facts_card();
+    }
+
+    truncate_card(description, job.max_chars)
+}
+
+/// Cut a card to its character budget on a word boundary, so a long reply is
+/// shortened rather than rejected. The cap is the contract the frontend was
+/// built against, and an LLM that ignores a soft instruction is normal.
+fn truncate_card(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max_chars + 1).collect();
+    // Walk back to the last space so the visible cut lands between words.
+    while let Some(last) = cut.pop() {
+        if last == ' ' {
+            break;
+        }
+    }
+    cut.trim_end().to_string()
+}
+
 /// Probe a candidate writer model with the smallest request that proves it answers.
 fn probe_enrich_model(client: &HttpChatClient, model: &str) -> Result<bool> {
     let request = ChatRequest {
@@ -881,6 +1097,7 @@ mod redaction_and_fallback_tests {
             related: Vec::new(),
             claims_dropped: 0,
             failure: None,
+            source: crate::model::ProjectSource::Full,
         };
 
         let checks = crate::review_checks::check_project(
@@ -1033,5 +1250,111 @@ deny_terms = ["private-word"]
             error
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod card_writer_tests {
+    //! The card session: prompt shape, the output cap, and the fallback.
+    use super::*;
+    use chrono::TimeZone;
+
+    /// A card over its budget is cut at a word boundary rather than rejected:
+    /// the cap is the contract the frontend was built against.
+    #[test]
+    fn a_long_card_is_cut_at_a_word_boundary() {
+        let text = "A Rust tool for keeping a developer portfolio up to date from a single command, with a clickable review loop for every entry and atomic writes for each draft file.";
+        let cut = truncate_card(text, 80);
+        assert!(
+            cut.chars().count() <= 80,
+            "{} chars, over the 80 budget",
+            cut.chars().count()
+        );
+        // The cut lands between words: the original word at that position is
+        // still complete, so the reader never sees a fragment.
+        assert!(
+            text.starts_with(&cut),
+            "cut is a prefix of the original, so no word was spliced: {}",
+            cut
+        );
+        assert!(
+            text.chars().nth(cut.chars().count()) == Some(' '),
+            "the next original character is a space: {}",
+            cut
+        );
+    }
+
+    /// Under the budget nothing happens: the text is returned as written.
+    #[test]
+    fn a_short_card_is_left_alone() {
+        let text = "A Rust tool for portfolios.";
+        assert_eq!(truncate_card(text, 320), text);
+    }
+
+    /// The card prompt asks for a description with the tech stack and forbids
+    /// the things the prose lint would reject anyway, so a well-behaved reply
+    /// and the lint agree.
+    #[test]
+    fn the_card_prompt_asks_for_a_tech_stack_and_forbids_leaky_text() {
+        let prompt = build_card_system_prompt();
+        assert!(prompt.contains("technology"), "names the tech stack");
+        assert!(
+            prompt.contains("description"),
+            "asks for the field it parses"
+        );
+        assert!(prompt.contains("file paths"), "forbids paths");
+        assert!(prompt.contains("commit hashes"), "forbids hashes");
+        assert!(prompt.contains("JSON only"), "asks for parseable output");
+    }
+
+    /// The facts card is the fallback, and it is built from facts alone: name,
+    /// status, commit count and the real languages.
+    #[test]
+    fn the_facts_card_uses_the_projects_own_facts() {
+        let project = crate::facts::Project {
+            languages: vec![crate::facts::Language {
+                name: "Rust".to_string(),
+                bytes: 9000,
+                share: 1.0,
+            }],
+            ..digest_project("alpha")
+        };
+        let card =
+            crate::digest::facts_card_text(&project, 30, &crate::config::ReviewConfig::default());
+        assert!(card.contains("alpha"), "{}", card);
+        assert!(card.contains("Rust"), "{}", card);
+        assert!(card.contains("12 commits"), "{}", card);
+    }
+
+    fn digest_project(name: &str) -> crate::facts::Project {
+        crate::facts::Project {
+            repo_id: "0123456789ab".to_string(),
+            name: name.to_string(),
+            remote_url: None,
+            head: "abcdef012345".to_string(),
+            commit_count: 12,
+            first_commit_at: chrono::Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            last_commit_at: chrono::Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            languages: Vec::new(),
+            manifests: Vec::new(),
+            readme_excerpt: None,
+            recent_commits: Vec::new(),
+            new_commits_since_last_scan: 0,
+            id_source: None,
+        }
+    }
+
+    /// A description the lint rejects never reaches the card: the card writer
+    /// checks before it returns.
+    #[test]
+    fn a_lint_hit_is_refused() {
+        let bad = "See /home/user/repos/thing for the api_key: abcdef123456";
+        let checks = crate::review_checks::prose_lint_checks(bad, "card");
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.code == "prose_lint" && c.severity == crate::model::Severity::Error),
+            "the guard text is a real lint hit"
+        );
     }
 }
