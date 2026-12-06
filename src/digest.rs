@@ -121,6 +121,22 @@ fn determine_status(last_commit_at: chrono::DateTime<Utc>, active_days: i64) -> 
     }
 }
 
+/// The same status rule, in the word the minimal card prints.
+///
+/// The card is public output with nobody reviewing it, so it must say exactly
+/// what an AI overview of the same project would say. One rule, shared: a card
+/// and an overview cannot disagree about active vs dormant because there is
+/// only one `determine_status`.
+pub fn determine_status_for_card(
+    last_commit_at: chrono::DateTime<Utc>,
+    active_days: i64,
+) -> &'static str {
+    match determine_status(last_commit_at, active_days) {
+        ProjectStatus::Active => "Active",
+        ProjectStatus::Dormant => "Dormant",
+    }
+}
+
 /// Build digest for a single project (sent to AI).
 #[allow(dead_code)]
 pub fn build_project_digest(project: &Project, active_days: i64) -> ProjectDigest {
